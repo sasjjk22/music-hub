@@ -120,6 +120,7 @@ export const ADMIN_HTML = `<!DOCTYPE html>
   <button class="tab active" id="t-overview" onclick="switchTab('overview')">概览与音源池</button>
   <button class="tab" id="t-subs" onclick="switchTab('subs')">订阅与二维码</button>
   <button class="tab" id="t-songs" onclick="switchTab('songs')">曲库管理</button>
+  <button class="tab" id="t-reports" onclick="switchTab('reports')">报错治理</button>
   <button class="tab" id="t-resolve" onclick="switchTab('resolve')">歌曲抓取实验室</button>
   <button class="tab" id="t-lyrics" onclick="switchTab('lyrics')">歌词库管理</button>
   <button class="tab" id="t-charts" onclick="switchTab('charts')">榜单管理</button>
@@ -135,7 +136,7 @@ export const ADMIN_HTML = `<!DOCTYPE html>
 
 <script>
 var ATOKEN = sessionStorage.getItem("mh_admin_tk") || "";
-var curTab = "overview", dashData = null, songRows = [], songPage = 1, lrcRows = [], lrcPage = 1, backfillRunning = false, benchRunning = false, benchState = null, toastTimer = null;
+var curTab = "overview", dashData = null, songRows = [], songPage = 1, lrcRows = [], lrcPage = 1, rptRows = [], backfillRunning = false, benchRunning = false, benchState = null, toastTimer = null;
 function esc(s) { return String(s || "").replace(/[&<>"']/g, function(c) { return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
 function toast(msg) {
   var el = document.getElementById("toast"); el.textContent = msg; el.classList.add("show");
@@ -184,12 +185,18 @@ function doLogin() {
   }).catch(function(e) { document.getElementById("loginErr").textContent = "请求异常：" + e.message; });
 }
 function logout() { sessionStorage.removeItem("mh_admin_tk"); ATOKEN = ""; renderLogin(""); }
+function syncReportsTabBadge() {
+  var btn = document.getElementById("t-reports"); if (!btn || !dashData) return;
+  var cnt = Number((dashData.stats && dashData.stats.pendingReports) || 0);
+  btn.textContent = cnt > 0 ? ("报错治理 (" + cnt + ")") : "报错治理";
+}
 function switchTab(t) {
   curTab = t;
-  ["overview", "subs", "songs", "resolve", "lyrics", "charts"].forEach(function(k) { var el = document.getElementById("t-" + k); if (el) el.classList.toggle("active", k === t); });
+  ["overview", "subs", "songs", "reports", "resolve", "lyrics", "charts"].forEach(function(k) { var el = document.getElementById("t-" + k); if (el) el.classList.toggle("active", k === t); });
   if (t === "overview") renderOverview();
   else if (t === "subs") renderSubsTab();
   else if (t === "songs") renderSongsTab();
+  else if (t === "reports") renderReportsTab();
   else if (t === "resolve") renderResolveTab();
   else if (t === "lyrics") renderLyricsTab();
   else if (t === "charts") renderChartsTab();
@@ -197,7 +204,11 @@ function switchTab(t) {
 function loadAll() {
   if (!ATOKEN) { renderLogin(""); return; }
   req("/api/admin/stats").then(function(d) {
-    dashData = d; document.getElementById("logoutBtn").style.display = "inline-block"; document.getElementById("tabBar").style.display = "flex"; switchTab(curTab);
+    dashData = d;
+    syncReportsTabBadge();
+    document.getElementById("logoutBtn").style.display = "inline-block";
+    document.getElementById("tabBar").style.display = "flex";
+    switchTab(curTab);
   }).catch(function(){});
 }
 
@@ -358,7 +369,7 @@ function renderOverview() {
   var tmoMs = Number(dashData.resolveTimeoutMs || 12000);
 
   var h = '<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;"><h3>曲库概览</h3><div style="display:flex;gap:8px;flex-wrap:wrap;"><button class="sm ' + (dbgOn ? "red" : "ghost") + '" onclick="togglePlayerDebug()">' + (dbgOn ? "🐛 调试窗口：已开启（点此隐藏）" : "🐛 开启播放器调试窗口") + '</button><button class="sm ghost" onclick="window.open(\\'/player?debug=1\\',\\'_blank\\')">打开调试播放器</button><button class="sm green" onclick="switchTab(\\'subs\\')">查看订阅源 / 切换融合模式</button></div></div>' +
-    '<div class="grid"><div class="stat"><b>' + (st.songs||0) + '</b><span>可用歌曲</span></div><div class="stat"><b>' + (st.charts||0) + '</b><span>精选榜单</span></div><div class="stat"><b>' + (st.lyrics||0) + ' (' + pct + '%)</b><span>歌词覆盖率</span></div><div class="stat"><b>' + (st.blocked||0) + '</b><span>已屏蔽</span></div></div><div style="margin-top:14px;">' + (dashData.categories || []).map(function(c) { return '<span class="badge">' + esc(c.category) + ': ' + c.c + '首</span>'; }).join("") + '</div>' +
+    '<div class="grid"><div class="stat"><b>' + (st.songs||0) + '</b><span>可用歌曲</span></div><div class="stat"><b>' + (st.charts||0) + '</b><span>精选榜单</span></div><div class="stat"><b>' + (st.lyrics||0) + ' (' + pct + '%)</b><span>歌词覆盖率</span></div><div class="stat"><b>' + (st.blocked||0) + '</b><span>已屏蔽</span></div><div class="stat" style="cursor:pointer;" onclick="switchTab(\\'reports\\')"><b style="color:' + ((st.pendingReports || 0) > 0 ? "#f59e0b" : "var(--acc)") + ';">' + (st.pendingReports||0) + '</b><span>待审报错 &rarr;</span></div></div><div style="margin-top:14px;">' + (dashData.categories || []).map(function(c) { return '<span class="badge">' + esc(c.category) + ': ' + c.c + '首</span>'; }).join("") + '</div>' +
     '<div class="tip-box">🐛 <b>调试窗口说明：</b>开启后，播放器顶部会显示「调试」按钮，可实时查看每首歌直连与云端各源请求路径、耗时、试听拦截及歌手/搜索接口详情；调试完成后点击上方按钮即可一键隐藏。</div></div>';
 
   var srcs = dashData.sources || [];
@@ -368,14 +379,14 @@ function renderOverview() {
     '<button class="sm" onclick="autoRankSources()">📊 按命中率重排优先级</button>' +
     '<button class="sm ghost" onclick="resetSourceStats()">🧹 重置统计</button>' +
     '<button class="sm ghost" onclick="testAllSrc()">一键全员测活</button>' +
-    '</div></div><div class="tbl-wrap"><table><thead><tr><th>ID</th><th>名称 / 地址</th><th>类型</th><th>优先级</th><th>状态</th><th>历史命中率 / 健康分</th><th>测活结果</th><th>操作</th></tr></thead><tbody>';
+    '</div></div><div class="tbl-wrap"><table><thead><tr><th>ID</th><th>名称 / 地址</th><th>类型</th><th>优先级(可直改)</th><th>状态</th><th>历史命中率 / 健康分</th><th>测活结果</th><th>操作</th></tr></thead><tbody>';
   for (var i = 0; i < srcs.length; i++) {
     var s = srcs[i];
-    h += '<tr><td>' + esc(s.id) + '</td><td><b>' + esc(s.name) + '</b><br><small style="color:var(--muted);">' + esc(s.endpoint) + '</small></td><td>' + esc(s.type) + '</td><td>' + s.priority + '</td><td>' + (s.enabled ? '<span class="badge ok">启用</span>' : '<span class="badge">停用</span>') + '</td><td id="stat-' + esc(s.id) + '">' + formatSourceStat(s.id) + '</td><td id="st-' + esc(s.id) + '"><small style="color:var(--muted);">未测</small></td><td style="white-space:nowrap;"><button class="sm" onclick="testSrc(' + i + ')">测活</button> <button class="sm ghost" onclick="editSrcForm(' + i + ')">改</button> <button class="sm ghost" onclick="toggleSrc(' + i + ')">' + (s.enabled ? "停" : "启") + '</button> <button class="sm red" onclick="delSrc(' + i + ')">删</button></td></tr>';
+    h += '<tr><td>' + esc(s.id) + '</td><td><b>' + esc(s.name) + '</b><br><small style="color:var(--muted);">' + esc(s.endpoint) + '</small></td><td>' + esc(s.type) + '</td><td><input type="number" value="' + s.priority + '" style="width:66px;padding:4px 6px;font-size:12px;" onchange="saveSrcPri(' + i + ',this.value)" /></td><td>' + (s.enabled ? '<span class="badge ok">启用</span>' : '<span class="badge">停用</span>') + '</td><td id="stat-' + esc(s.id) + '">' + formatSourceStat(s.id) + '</td><td id="st-' + esc(s.id) + '"><small style="color:var(--muted);">未测</small></td><td style="white-space:nowrap;"><button class="sm" onclick="testSrc(' + i + ')">测活</button> <button class="sm ghost" onclick="editSrcForm(' + i + ')">改</button> <button class="sm ghost" onclick="toggleSrc(' + i + ')">' + (s.enabled ? "停" : "启") + '</button> <button class="sm red" onclick="delSrc(' + i + ')">删</button></td></tr>';
   }
   h += '</tbody></table></div><div class="row" style="margin-top:12px;"><input id="sid" placeholder="ID 如 myapi" style="width:95px;" /><input id="sname" placeholder="名称" style="width:120px;" /><select id="stype"><option value="agg">agg</option><option value="kuwo">kuwo</option><option value="vkeys">vkeys</option><option value="migu">migu</option><option value="kugou">kugou</option><option value="meting">meting</option><option value="native">native</option><option value="bili">bili</option></select><input id="send" placeholder="Endpoint URL" style="flex:1;min-width:180px;" /><input id="spri" type="number" value="20" style="width:65px;" /><button onclick="addSrc()">保存音源</button></div>' +
     '<div id="benchWrap">' + renderBenchBoxHtml() + '</div>' +
-    '<div class="tip-box">⚡ <b>动态分波说明：</b>Worker 根据「手动优先级 + 近期健康分(EMA) - 均耗惩罚」实时排名，第 1 波（0ms）并发前 4 名主力源，第 2 波（950ms）再唤醒兜底源。长期 503 的源会自动降权让位，恢复后一旦命中即快速回分。</div></div>';
+    '<div class="tip-box">⚡ <b>动态分波说明：</b>Worker 根据「手动优先级 + 近期健康分(EMA) - 均耗惩罚」实时排名，第 1 波（0ms）并发前 4 名主力源，第 2 波（950ms）再唤醒兜底源。表格里的优先级数字可直接修改并回车/失焦自动保存。</div></div>';
 
   h += '<div class="card"><h3>云端并发解析全局超时（resolveTimeoutMs）</h3><div class="row"><span class="cfg-lbl">总超时(ms):</span><input id="tmoIn" type="number" min="3000" max="25000" step="500" value="' + esc(tmoMs) + '" style="width:110px;" /><button class="sm ghost" onclick="document.getElementById(\\'tmoIn\\').value=8000">8s (极速)</button><button class="sm ghost" onclick="document.getElementById(\\'tmoIn\\').value=12000">12s (推荐)</button><button class="sm ghost" onclick="document.getElementById(\\'tmoIn\\').value=18000">18s (深挖)</button><button onclick="saveResolveTimeout()">保存超时</button></div><div style="font-size:12px;color:var(--muted);">允许范围 3000 ~ 25000 ms，控制单次 /api/play 全源竞速的最长等待时间。</div></div>';
 
@@ -387,6 +398,14 @@ function renderOverview() {
   document.getElementById("main").innerHTML = h;
 }
 
+function saveSrcPri(i, val) {
+  var s = dashData.sources[i]; if (!s) return;
+  var p = Number(val); if (isNaN(p)) return;
+  req("/api/admin/source", { method: "POST", body: JSON.stringify({ id: s.id, name: s.name, type: s.type, endpoint: s.endpoint, priority: p, enabled: s.enabled }) }).then(function() {
+    toast("音源「" + s.name + "」优先级已更新为 " + p);
+    loadAll();
+  });
+}
 function testSrc(i) {
   var s = dashData.sources[i]; if (!s) return;
   var cell = document.getElementById("st-" + s.id); if (cell) cell.innerHTML = '<small>测活中...</small>';
@@ -471,7 +490,7 @@ function runBenchmark() {
   });
 }
 function autoRankSources() {
-  req("/api/admin/source/auto-rank", { method: "POST", body: "{}" }).then(function(r) {
+  req("/api/admin/source/auto-rank", { method: "POST", body: "{}" }).then(function() {
     toast("已按近期健康分与耗时重排优先级（第1波将跑前4名）");
     loadAll();
   }).catch(function(e) { toast("重排失败：" + e.message); });
@@ -502,6 +521,81 @@ function saveSyncCfg() {
 function saveJunk() {
   var v = document.getElementById("junkIn").value;
   req("/api/admin/settings", { method: "POST", body: JSON.stringify({ junkWords: v }) }).then(function(){ dashData.junkWords = v; toast("过滤词已保存"); });
+}
+
+// -------- 报错治理标签页 --------
+function renderReportsTab() {
+  var thr = Number(dashData.reportThreshold != null ? dashData.reportThreshold : 2);
+  var h = '<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:8px;">' +
+    '<div><h3 style="margin-bottom:4px;">防恶意报错 & 自动生效阈值设置</h3><p style="font-size:12px;color:var(--muted);margin:0;">前端二次弹窗防误触，后端按 IP 限流 + 一人一票去重；达到阈值才全库生效（歌曲停抓 / 歌词覆盖换源）。</p></div>' +
+    '<div class="row" style="margin:0;"><select id="rptThrSel">' +
+    '<option value="0"' + (thr === 0 ? " selected" : "") + '>0 = 仅记录待审核（不自动改库）</option>' +
+    '<option value="1"' + (thr === 1 ? " selected" : "") + '>1 = 立即生效（适合个人自用）</option>' +
+    '<option value="2"' + (thr === 2 ? " selected" : "") + '>2 = 需 2 个独立用户确认（推荐防刷）</option>' +
+    '<option value="3"' + (thr === 3 ? " selected" : "") + '>3 = 需 3 个独立用户确认（公开强防刷）</option>' +
+    '<option value="5"' + (thr === 5 ? " selected" : "") + '>5 = 需 5 个独立用户确认</option>' +
+    '</select><button onclick="saveReportThreshold()">保存阈值</button></div></div></div>';
+
+  h += '<div class="card"><h3>用户报错记录与治理</h3><div class="row">' +
+    '<select id="rptStFlt" onchange="loadReports()"><option value="all">全部状态</option><option value="pending">待审核</option><option value="active">已生效</option><option value="protected">已保护</option><option value="ignored">已忽略</option></select>' +
+    '<select id="rptTpFlt" onchange="loadReports()"><option value="all">全部类型</option><option value="song">🎵 歌曲报错</option><option value="lyric">📝 歌词报错</option></select>' +
+    '<button class="ghost sm" onclick="loadReports()">刷新列表</button></div><div id="rptTbl">加载中...</div></div>';
+  document.getElementById("main").innerHTML = h;
+  loadReports();
+}
+function saveReportThreshold() {
+  var v = Number(document.getElementById("rptThrSel").value);
+  req("/api/admin/settings", { method: "POST", body: JSON.stringify({ reportThreshold: v }) }).then(function() {
+    dashData.reportThreshold = v;
+    toast("报错自动生效阈值已更新为 " + v);
+  });
+}
+function loadReports() {
+  var st = document.getElementById("rptStFlt")?.value || "all";
+  var tp = document.getElementById("rptTpFlt")?.value || "all";
+  req("/api/admin/reports?status=" + encodeURIComponent(st) + "&type=" + encodeURIComponent(tp)).then(function(d) {
+    rptRows = d.reports || [];
+    if (!rptRows.length) { document.getElementById("rptTbl").innerHTML = '<div style="padding:30px;text-align:center;color:var(--muted);">暂无报错记录</div>'; return; }
+    var h = '<div class="tbl-wrap"><table><thead><tr><th>类型</th><th>歌曲 / 歌手</th><th>原因与备注</th><th>独立票数</th><th>状态</th><th>更新时间</th><th>治理操作</th></tr></thead><tbody>';
+    for (var i = 0; i < rptRows.length; i++) {
+      var r = rptRows[i];
+      var typeBadge = r.report_type === "song" ? '<span class="badge blk">🎵 歌曲</span>' : '<span class="badge">📝 歌词</span>';
+      var stBadge = r.status === "active"
+        ? '<span class="badge blk">已生效</span>'
+        : (r.status === "protected" ? '<span class="badge ok">已保护</span>' : (r.status === "ignored" ? '<span class="badge">已忽略</span>' : '<span class="badge miss">待审核</span>'));
+      var tStr = r.updated_at ? new Date(r.updated_at * 1000).toLocaleString("zh-CN") : "-";
+      var appLabel = r.report_type === "song" ? "停抓歌曲" : "重抓新词";
+      h += '<tr><td>' + typeBadge + '</td><td><b>' + esc(r.title) + '</b><br><small style="color:var(--muted);">' + esc(r.artist) + '</small></td><td>' + esc(r.reason || "-") + (r.note ? '<br><small style="color:var(--muted);">' + esc(r.note) + '</small>' : '') + '</td><td><b>' + (r.vote_count || 0) + '</b></td><td>' + stBadge + '</td><td><small style="color:var(--muted);">' + esc(tStr) + '</small></td><td style="white-space:nowrap;">' +
+        '<button class="sm" onclick="doReportAction(' + i + ',\\'approve\\')">' + appLabel + '</button> ' +
+        '<button class="sm green" onclick="doReportAction(' + i + ',\\'restore\\')">恢复</button> ' +
+        '<button class="sm ghost" onclick="doReportAction(' + i + ',\\'protect\\')" title="恢复并加白名单锁，防止恶意再刷">保护</button> ' +
+        '<button class="sm red" onclick="doReportAction(' + i + ',\\'delete\\')">删</button></td></tr>';
+    }
+    h += '</tbody></table></div>';
+    document.getElementById("rptTbl").innerHTML = h;
+  });
+}
+function doReportAction(i, action) {
+  var r = rptRows[i]; if (!r) return;
+  if (action === "delete" && !confirm("确认删除这条报错记录？（不会自动修改歌曲原有状态）")) return;
+  req("/api/admin/report/action", {
+    method: "POST",
+    body: JSON.stringify({ normKey: r.norm_key, reportType: r.report_type, action: action })
+  }).then(function(res) {
+    if (action === "approve") {
+      toast(r.report_type === "lyric"
+        ? (res.switched ? ("已重抓切换为「" + res.lyric_source + "」版歌词") : "无其他版本，已暂停抓取该曲歌词")
+        : "已生效停抓该歌曲");
+    } else if (action === "restore") {
+      toast("已恢复正常抓取并清空计票");
+    } else if (action === "protect") {
+      toast("已恢复并启用白名单保护，防恶意重报");
+    } else {
+      toast("已删除记录");
+    }
+    loadReports();
+    req("/api/admin/stats").then(function(d) { dashData = d; syncReportsTabBadge(); }).catch(function(){});
+  }).catch(function(e) { toast("操作失败：" + e.message); });
 }
 
 var lastResolveDebug = null;
