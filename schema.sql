@@ -105,3 +105,28 @@ INSERT OR IGNORE INTO settings (key, value) VALUES
   ('sync_enabled', '1'),
   ('sync_lrc_limit', '450'),
   ('sync_chart_max', '120');
+
+-- 7. 歌曲与歌词报错治理表（防止恶意报错与重复投票）
+CREATE TABLE IF NOT EXISTS reports (
+  norm_key TEXT NOT NULL,
+  report_type TEXT NOT NULL,     -- 'song' | 'lyric'
+  song_id INTEGER DEFAULT 0,
+  title TEXT NOT NULL,
+  artist TEXT DEFAULT '',
+  reason TEXT DEFAULT '',
+  note TEXT DEFAULT '',
+  vote_count INTEGER DEFAULT 0,
+  status TEXT DEFAULT 'pending', -- 'pending' | 'active' | 'ignored' | 'protected'
+  updated_at INTEGER DEFAULT 0,
+  PRIMARY KEY (norm_key, report_type)
+);
+
+CREATE TABLE IF NOT EXISTS report_votes (
+  norm_key TEXT NOT NULL,
+  report_type TEXT NOT NULL,
+  reporter_hash TEXT NOT NULL,
+  created_at INTEGER DEFAULT 0,
+  PRIMARY KEY (norm_key, report_type, reporter_hash)
+);
+
+INSERT OR IGNORE INTO settings (key, value) VALUES ('report_threshold', '2');
