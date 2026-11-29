@@ -529,7 +529,8 @@ def main():
             cover_repair = (not old["cover"]) and bool(item["cover"])
             dur_repair = (old["duration"] == 0) and (item["duration"] > 0)
             miss_active = str(old["id"]) in lrc_miss
-            need_lrc = (not old["has_lrc"]) and (not miss_active) and (lrc_attempts < lrc_limit)
+            lrc_blocked = bool(old["source_ids"].get("lrc_blocked"))
+            need_lrc = (not old["has_lrc"]) and (not lrc_blocked) and (not miss_active) and (lrc_attempts < lrc_limit)
 
             lrc, trans = "", ""
             if need_lrc:
