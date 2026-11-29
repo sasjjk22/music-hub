@@ -1382,10 +1382,11 @@ function addNext(i) { var s = viewSongs[i]; if (!s) return; if (!playQueue.lengt
 function renderSrcBar() {
   var bar = document.getElementById("srcBar");
   if (!candidates.length) { bar.innerHTML = '<span style="font-size:11px;color:var(--muted);">正在并发探测全网正式音源...</span>'; return; }
+  var moreBtn = (allCloudSeq !== playSeq) ? '<button class="src-item" onclick="manualFetchAllSources()">+ 探测更多源</button>' : "";
   bar.innerHTML = candidates.map(function(c, i) {
     var cls = i === curCandIdx ? "src-item cur" : (c.isTrial ? "src-item warn" : "src-item ok");
     return '<button class="' + cls + '" onclick="pickCandidate(' + i + ',true)">' + esc(c.label) + '</button>';
-  }).join("");
+  }).join("") + moreBtn;
 }
 function addCandidate(seq, cand) {
   if (seq !== playSeq || !cand || !cand.url) return;
@@ -1552,26 +1553,39 @@ function fetchCloudPlay(s, seq, immediate, reason) {
     if (!res.error && res.url) {
       addCandidate(seq, { label: "云端(" + (res.source || "ok") + ")", url: res.needProxy ? res.proxyUrl : res.url, rawUrl: res.url, rawSrc: res.source || "", isTrial: false, cloudSource: res.source || "" });
     } else if (!candidates.length) {
-      document.getElementById("srcBar").innerHTML = '<span style="font-size:11px;color:var(--warn);">暂未匹配到完整源 (' + esc((res.trace || []).join(" | ")) + ')</span>';
+      document.getElementById("srcBar").innerHTML = '<span style="font-size:11px;color:var(--warn);">暂未匹配到完整源 (' + esc((res.trace || []).join(" | ")) + ')</span> <button class="src-item" onclick="manualFetchAllSources()">重试全源</button>';
       document.getElementById("dArtist").textContent = s.artist + " · 暂无可用完整源";
       setPlayIcon(false);
     } else if (candidates.every(function(x) { return x.isTrial; }) && candidates[0]) {
       pickCandidate(0, true);
       toast("该曲暂无完整版，已播放可用短版/试听");
     }
-    fetchAllCloudSources(s, seq);
   }).catch(function(err) {
     cloudDone = true;
     if (seq === playSeq && dbgOn) dbgLogPlay("err", "云端兜底", "请求异常 (" + (Date.now() - t0) + "ms)", (err && err.message) || String(err));
-    fetchAllCloudSources(s, seq);
+    if (seq === playSeq && !candidates.length) {
+      document.getElementById("srcBar").innerHTML = '<span style="font-size:11px;color:var(--warn);">云端请求异常</span> <button class="src-item" onclick="manualFetchAllSources()">重试全源</button>';
+    }
   });
 }
 
+function manualFetchAllSources() {
+  if (!curSong) return;
+  toast("正在探测其余可用云端源...", 3500);
+  fetchAllCloudSources(curSong, playSeq);
+}
 function fetchAllCloudSources(s, seq) {
   if (!s || seq !== playSeq || allCloudSeq === seq) return;
   allCloudSeq = seq;
-  var dbgOn = isDebugActive();
-  var qUrl = "/api/play?id=" + (s.id || 0) + "&q=high&all=1&ext_source=" + encodeURIComponent(s.ext_source || "") + "&ext_id=" + encodeURIComponent(s.ext_id || "") + "&title=" + encodeURIComponent(s.title || "") + "&artist=" + encodeURIComponent(s.artist || "") + "&album=" + encodeURIComponent(s.album || "") + "&cover=" + encodeURIComponent(s.cover || "") + "&duration=" + (s.duration || 0) + (dbgOn ? "&debug=1" : "");
+  renderSrcBar();
+  var dbgOn = isDebugActive(), doneSkips = [];
+  for (var k = 0; k < candidates.length; k++) {
+    if (candidates[k].cloudSource && !candidates[k].isTrial) {
+      var sid = mapCloudSkipId(candidates[k].cloudSource);
+      if (sid && doneSkips.indexOf(sid) < 0) doneSkips.push(sid);
+    }
+  }
+  var qUrl = "/api/play?id=" + (s.id || 0) + "&q=high&all=1&ext_source=" + encodeURIComponent(s.ext_source || "") + "&ext_id=" + encodeURIComponent(s.ext_id || "") + "&title=" + encodeURIComponent(s.title || "") + "&artist=" + encodeURIComponent(s.artist || "") + "&album=" + encodeURIComponent(s.album || "") + "&cover=" + encodeURIComponent(s.cover || "") + "&duration=" + (s.duration || 0) + (doneSkips.length ? "&skip=" + encodeURIComponent(doneSkips.join(",")) : "") + (dbgOn ? "&debug=1" : "");
   api(qUrl).then(function(res) {
     if (seq !== playSeq || !res) return;
     if (res.songId) s.id = res.songId;
@@ -1593,7 +1607,9 @@ function fetchAllCloudSources(s, seq) {
         cloudSource: it.source
       });
     }
-  }).catch(function(){});
+    renderSrcBar();
+    toast(list.length ? ("已补充 " + list.length + " 个云端备用源") : "未发现更多云端备用源");
+  }).catch(function(){ renderSrcBar(); });
 }
 
 function playQueueIdx(idx) {
@@ -1715,8 +1731,7 @@ audio.addEventListener("loadedmetadata", function() {
   }
 });
 audio.addEventListener("waiting", function() { if (curSong) document.getElementById("dArtist").textContent = curSong.artist + " · 缓冲中..."; });
-audio.addEventListener("playing", function() { var c = candidates[curCandIdx]; if (curSong && c) document.getElementById("dArtist").textContent = curSong.artist + " · " + c.label; if (curSong) fetchAllCloudSources(curSong, playSeq); });
-
+audio.addEventListener("playing", function() { var c = candidates[curCandIdx]; if (curSong && c) document.getElementById("dArtist").textContent = curSong.artist + " · " + c.label; });
 function setPlayIcon(p) {
   var i = p ? "&#10074;&#10074;" : "&#9654;";
   ["playFab", "playFabM", "playFabS"].forEach(function(id) { var el = document.getElementById(id); if (el) el.innerHTML = i; });
