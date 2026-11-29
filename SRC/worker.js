@@ -75,8 +75,8 @@ let runtimeCfgCache = { ts: 0, junkWords: DEFAULT_JUNK_WORDS, sources: [], subMo
 let biliAuthCache = { buvid3: "", buvid4: "", imgKey: "", subKey: "", ts: 0 };
 const loginFailMap = new Map();
 
-const LYRIC_CACHE_TTL_DAYS = 20;      // 超过 30 天未使用的歌词缓存自动清理（改为 0 可关闭）
-const LYRIC_GC_INTERVAL_SEC = 86400;  // 每 24 小时最多执行一次清理
+const LYRIC_CACHE_TTL_DAYS = 30;
+const LYRIC_GC_INTERVAL_SEC = 86400;
 let lyricGcLastCheckMs = 0;
 
 async function maybeCleanupExpiredLyrics(env) {
@@ -100,6 +100,152 @@ async function maybeCleanupExpiredLyrics(env) {
       "WHERE id IN (SELECT id FROM songs WHERE (length(lyric_lrc) > 0 OR length(lyric_trans) > 0) AND updated_at < ? LIMIT 500)"
     ).bind(cutoff).run();
   } catch {}
+}
+
+const reportRateMap = new Map();
+
+function checkReportRateLimit(ip) {
+  const now = Date.now();
+  const key = String(ip || "unknown");
+  const rec = reportRateMap.get(key) || { times: [], lastAt: 0 };
+  if (now - rec.lastAt < 8000) return "操作太快，请 8 秒后再试";
+  rec.times = rec.times.filter((t) => now - t < 600000);
+  if (rec.times.length >= 8) return "10 分钟内报错次数已达上限，请稍后再试";
+  rec.times.push(now);
+  rec.lastAt = now;
+  reportRateMap.set(key, rec);
+  if (reportRateMap.size > 500) {
+    for (const [k, v] of reportRateMap) if (now - v.lastAt > 600000) reportRateMap.delete(k);
+  }
+  return "";
+}
+
+async function getReportThreshold(env) {
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key = 'report_threshold'").first();
+    const n = Number(row?.value ?? 2);
+    return Number.isFinite(n) ? Math.max(0, Math.min(10, Math.floor(n))) : 2;
+  } catch {
+    return 2;
+  }
+}
+
+function lrcContentFingerprint(raw) {
+  return String(raw || "")
+    .replace(/\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/g, "")
+    .replace(/\s+/g, "")
+    .toLowerCase()
+    .slice(0, 160);
+}
+
+async function applyReportEffect(env, ctx, normKey, reportType, opts = {}) {
+  const {
+    title = "", artist = "", album = "", cover = "", duration = 0,
+    extSource = "", extId = "", badLrcSource = "", reason = "", persist = true,
+  } = opts;
+  const nowSec = Math.floor(Date.now() / 1000);
+  let song = await env.DB.prepare("SELECT * FROM songs WHERE norm_key = ?").bind(normKey).first();
+  if (!song && persist && title) {
+    const initIds = extSource && extId ? JSON.stringify({ [extSource]: extId }) : "{}";
+    await env.DB.prepare(
+      "INSERT INTO songs (norm_key,title,artist,album,cover,duration,category,tags,score,source_ids_json,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(norm_key) DO NOTHING"
+    ).bind(normKey, title, artist || "未知歌手", album || "", cover || "", Number(duration || 0), "点播收藏", "", 300, initIds, nowSec).run();
+    song = await env.DB.prepare("SELECT * FROM songs WHERE norm_key = ?").bind(normKey).first();
+  }
+
+  if (reportType === "song") {
+    if (!song || !persist) return { song };
+    await env.DB.prepare("UPDATE songs SET is_blocked = 1, updated_at = ? WHERE id = ?").bind(nowSec, song.id).run();
+    if (ctx) {
+      for (const q of ["high", "standard", "low", "super"]) {
+        ctx.waitUntil(caches.default.delete(new Request(`${CACHE_PREFIX}/play/${song.id}/${q}/auto/none`)).catch(() => {}));
+      }
+      await purgeHomeCache(ctx);
+    }
+    return { song };
+  }
+
+  let ids = {};
+  try { ids = JSON.parse(song?.source_ids_json || "{}"); } catch {}
+  if (!ids.netease && extSource === "netease" && /^\d+$/.test(extId)) ids.netease = extId;
+  if (!ids.msr && extSource === "msr" && extId) ids.msr = extId;
+
+  const cleanBadSrc = String(badLrcSource || "").replace(/^d1_cache:?/, "").trim();
+  const prevSrc = (cleanBadSrc && cleanBadSrc !== "d1_cache") ? cleanBadSrc : String(ids.lrc_source || "");
+  const badSources = [...new Set([...(Array.isArray(ids.bad_lrc_sources) ? ids.bad_lrc_sources : []), ...(prevSrc ? [prevSrc] : [])])].slice(-8);
+
+  const badFps = [...(Array.isArray(ids.bad_lrc_fps) ? ids.bad_lrc_fps : [])];
+  if (song?.lyric_lrc && (!prevSrc || !reason.includes("时间轴"))) {
+    const fp = lrcContentFingerprint(song.lyric_lrc);
+    if (fp && !badFps.includes(fp)) badFps.push(fp);
+  }
+  const slicedFps = badFps.slice(-6);
+
+  const alt = await fetchLiveLyric(
+    extSource || (ids.netease ? "netease" : ids.msr ? "msr" : ""),
+    extId || ids.netease || ids.msr || "",
+    song?.title || title,
+    song?.artist || artist,
+    Number(song?.duration || duration || 0),
+    ids,
+    badSources,
+    slicedFps
+  );
+
+  if (persist && song) {
+    ids.bad_lrc_sources = badSources;
+    ids.bad_lrc_fps = slicedFps;
+    if (alt.lrc && alt.lrc.length > 10) {
+      ids.lrc_source = alt.source || "";
+      delete ids.lrc_blocked;
+      await env.DB.prepare("UPDATE songs SET lyric_lrc = ?, lyric_trans = ?, source_ids_json = ?, updated_at = ? WHERE id = ?")
+        .bind(alt.lrc, alt.trans || "", JSON.stringify(ids), nowSec, song.id).run();
+    } else {
+      delete ids.lrc_source;
+      ids.lrc_blocked = 1;
+      await env.DB.prepare("UPDATE songs SET lyric_lrc = '', lyric_trans = '', source_ids_json = ?, updated_at = ? WHERE id = ?")
+        .bind(JSON.stringify(ids), nowSec, song.id).run();
+    }
+  }
+
+  return {
+    song,
+    switched: Boolean(alt.lrc && alt.lrc.length > 10),
+    lyric_lrc: alt.lrc || "",
+    lyric_trans: alt.trans || "",
+    lyric_source: alt.lrc ? (alt.source || "") : (persist ? "reported_blocked" : ""),
+  };
+}
+
+async function revertReportEffect(env, normKey, reportType) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const song = await env.DB.prepare("SELECT * FROM songs WHERE norm_key = ?").bind(normKey).first();
+  if (!song) return;
+  if (reportType === "song") {
+    await env.DB.prepare("UPDATE songs SET is_blocked = 0, updated_at = ? WHERE id = ?").bind(nowSec, song.id).run();
+  } else if (reportType === "lyric") {
+    let ids = {};
+    try { ids = JSON.parse(song.source_ids_json || "{}"); } catch {}
+    delete ids.lrc_blocked;
+    delete ids.bad_lrc_sources;
+    delete ids.bad_lrc_fps;
+    await env.DB.prepare("UPDATE songs SET source_ids_json = ?, updated_at = ? WHERE id = ?")
+      .bind(JSON.stringify(ids), nowSec, song.id).run();
+  }
+}
+
+async function filterBlockedSongs(env, songs) {
+  if (!Array.isArray(songs) || !songs.length) return songs || [];
+  const keys = [...new Set(songs.map((s) => s?.norm_key).filter(Boolean))];
+  if (!keys.length) return songs;
+  const blocked = new Set();
+  for (let i = 0; i < keys.length; i += 60) {
+    const chunk = keys.slice(i, i + 60);
+    const ph = chunk.map(() => "?").join(",");
+    const { results } = await env.DB.prepare(`SELECT norm_key FROM songs WHERE is_blocked = 1 AND norm_key IN (${ph})`).bind(...chunk).all().catch(() => ({ results: [] }));
+    for (const r of results || []) blocked.add(r.norm_key);
+  }
+  return blocked.size ? songs.filter((s) => !blocked.has(s?.norm_key)) : songs;
 }
 
 function parseSourceStats(raw) {
@@ -1651,7 +1797,7 @@ async function resolvePlayUrl(song, quality, env, prefer = "", skip = "", forceT
 
   const tier = getSongDifficulty(song, ids, forceTier);
   const totalMs = Math.max(3000, Math.min(25000, Number(cfg.resolveTimeoutMs || 12000)));
-  const reqMs = Math.max(4000, Math.min(totalMs - 600, Math.round(totalMs * 0.72)));
+  const reqMs = Math.max(2400, Math.min(totalMs - 600, Math.round(totalMs * 0.72)));
   const strictIdCheck = strictIdentity && ids.netease ? validateNeteaseSongId(song, ids.netease) : Promise.resolve(true);
   trace.push(`T${tier}`, `L${totalMs}`);
 
@@ -1839,7 +1985,7 @@ async function resolveAllPlayUrls(song, quality, env, debugMode = false) {
   const isEnabled = (id) => { const s = srcMap.get(id); return !s || Number(s.enabled) === 1; };
   const tier = getSongDifficulty(song, ids, 0);
   const totalMs = Math.max(3000, Math.min(25000, Number(cfg.resolveTimeoutMs || 12000)));
-  const reqMs = Math.max(4000, Math.min(totalMs - 600, Math.round(totalMs * 0.78)));
+  const reqMs = Math.max(2400, Math.min(totalMs - 600, Math.round(totalMs * 0.78)));
   const strictIdentity = isStrictSong(song);
   const strictIdCheck = strictIdentity && ids.netease ? validateNeteaseSongId(song, ids.netease) : Promise.resolve(true);
   const hits = [], seenUrl = new Set(), debugSources = [], outcomes = [];
@@ -2006,18 +2152,23 @@ async function runSongResolveDebug(body, env) {
   return output;
 }
 
-async function fetchLiveLyric(extSource, extId, title, artist, durationSec = 0, ids = {}) {
+async function fetchLiveLyric(extSource, extId, title, artist, durationSec = 0, ids = {}, excludeSources = [], excludeFps = []) {
   const cleanTitle = String(title || "").trim(), cleanArtist = splitFirstArtist(artist || ""), kw = `${normalizeName(cleanTitle)} ${cleanArtist}`.trim();
   const neId = ids.netease || (extSource === "netease" ? extId : ""), msrId = ids.msr || (extSource === "msr" ? extId : "");
+  const badSet = new Set((excludeSources || []).map((x) => String(x || "").toLowerCase()).filter(Boolean));
+  const badFpSet = new Set((excludeFps || []).filter(Boolean));
   const candidates = [];
   const pushLrc = (source, lrc, trans = "") => {
+    if (badSet.has(String(source || "").toLowerCase())) return;
     const cLrc = cleanLrcText(lrc), cTrans = cleanLrcText(trans);
     if (!cLrc || cLrc.length <= 10) return;
+    const fp = lrcContentFingerprint(cLrc);
+    if (fp && badFpSet.has(fp)) return;
     candidates.push({ source, lrc: cLrc, trans: cTrans, rank: isSyncedLrc(cLrc) ? (cTrans ? 4 : 3) : (cTrans ? 2 : 1) });
   };
   const tasks = [];
-  if (msrId) tasks.push((async () => { const u = (await (await fetchTimeout(`https://monster-siren.hypergryph.com/api/song/${msrId}`, {}, 3000)).json())?.data?.lyricUrl; if (u) pushLrc("msr", await (await fetchTimeout(u, {}, 3000)).text()); })().catch(() => {}));
-  tasks.push((async () => {
+  if (msrId && !badSet.has("msr")) tasks.push((async () => { const u = (await (await fetchTimeout(`https://monster-siren.hypergryph.com/api/song/${msrId}`, {}, 3000)).json())?.data?.lyricUrl; if (u) pushLrc("msr", await (await fetchTimeout(u, {}, 3000)).text()); })().catch(() => {}));
+  if (!badSet.has("netease")) tasks.push((async () => {
     let tid = /^\d+$/.test(String(neId || "")) ? String(neId) : "";
     if (!tid && cleanTitle) {
       const found = await liveSearchSongs(kw || cleanTitle, 5, 1, DEFAULT_JUNK_WORDS).catch(() => []);
@@ -2029,11 +2180,11 @@ async function fetchLiveLyric(extSource, extId, title, artist, durationSec = 0, 
     const d = await (await fetchTimeout(`https://music.163.com/api/song/lyric?id=${tid}&lv=-1&kv=-1&tv=-1`, { headers: NE_HEADERS }, 3200)).json();
     if (d?.lrc?.lyric) pushLrc("netease", d.lrc.lyric, d.tlyric?.lyric || "");
   })().catch(() => {}));
-  if (["netease", "joox", "kugou"].includes(extSource) && extId) {
+  if (["netease", "joox", "kugou"].includes(extSource) && extId && !badSet.has(`gd:${extSource}`)) {
     tasks.push((async () => { const d = await (await fetchTimeout(`https://music-api.gdstudio.xyz/api.php?use_xbridge3=true&types=lyric&source=${encodeURIComponent(extSource)}&id=${encodeURIComponent(extId)}`, { headers: { "User-Agent": UA, Referer: "https://music.gdstudio.xyz/" } }, 3200)).json(); if (d?.lyric) pushLrc(`gd:${extSource}`, d.lyric, d.tlyric || ""); })().catch(() => {}));
   }
   if (cleanTitle) {
-    tasks.push((async () => {
+    if (!badSet.has("kugou")) tasks.push((async () => {
       const sr = await fetchTimeout(`http://msearchcdn.kugou.com/api/v3/search/song?keyword=${encodeURIComponent(kw || cleanTitle)}&page=1&pagesize=5`, { headers: { "User-Agent": UA } }, 3000);
       if (!sr.ok) return;
       let best = null, bsc = -100;
@@ -2045,13 +2196,13 @@ async function fetchLiveLyric(extSource, extId, title, artist, durationSec = 0, 
       const dl = await (await fetchTimeout(`https://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(cand.id)}&accesskey=${encodeURIComponent(cand.accesskey)}&fmt=lrc&charset=utf8`, { headers: { "User-Agent": UA } }, 3000)).json();
       if (dl?.content) pushLrc("kugou", decodeBase64Utf8(dl.content));
     })().catch(() => {}));
-    tasks.push((async () => {
+    if (!badSet.has("kuwo")) tasks.push((async () => {
       const rids = await searchKuwoRids(kw || cleanTitle, { title: cleanTitle, artist, duration: durationSec }, DEFAULT_JUNK_WORDS, 2800, 1).catch(() => []);
       if (!rids.length) return;
       const list = (await (await fetchTimeout(`https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${rids[0]}`, { headers: { "User-Agent": UA } }, 2800)).json())?.data?.lrclist;
       if (Array.isArray(list) && list.length) pushLrc("kuwo", list.map((row) => `[${String(Math.floor(Number(row.time || 0) / 60)).padStart(2, "0")}:${(Number(row.time || 0) % 60).toFixed(2).padStart(5, "0")}]${row.lineLyric || ""}`).join("\n"));
     })().catch(() => {}));
-    tasks.push((async () => {
+    if (!badSet.has("vkeys:qq")) tasks.push((async () => {
       const sr = await fetchTimeout(`https://api.vkeys.cn/v2/music/tencent?word=${encodeURIComponent(kw || cleanTitle)}&n=1`, { headers: { "User-Agent": UA } }, 2800);
       if (!sr.ok) return;
       const d = (await sr.json())?.data, mid = d?.mid || d?.id;
@@ -2059,7 +2210,7 @@ async function fetchLiveLyric(extSource, extId, title, artist, durationSec = 0, 
       const lr = await (await fetchTimeout(`https://api.vkeys.cn/v2/music/tencent/lyric?mid=${encodeURIComponent(mid)}`, { headers: { "User-Agent": UA } }, 2800)).json();
       if (lr?.data?.lrc) pushLrc("vkeys:qq", lr.data.lrc, lr.data.trans || "");
     })().catch(() => {}));
-    tasks.push((async () => {
+    if (!badSet.has("lrclib")) tasks.push((async () => {
       const r = await fetchTimeout(`https://lrclib.net/api/get?track_name=${encodeURIComponent(normalizeName(cleanTitle))}&artist_name=${encodeURIComponent(cleanArtist)}`, {}, 2800);
       if (r.ok) { const d = await r.json(); const txt = d?.syncedLyrics || d?.plainLyrics || ""; if (txt) { pushLrc("lrclib", txt); return; } }
       const sr = await fetchTimeout(`https://lrclib.net/api/search?q=${encodeURIComponent(kw || cleanTitle)}`, {}, 2800);
@@ -2164,8 +2315,11 @@ export default {
           const ranked = [...(cfg.sources || [])].sort((a, b) => {
             const sa = stats[a.id] || { ema: 50, avgMs: 9999, ok: 0, fail: 0 };
             const sb = stats[b.id] || { ema: 50, avgMs: 9999, ok: 0, fail: 0 };
-            const ha = (sa.ok || 0) + (sa.fail || 0) > 0 ? Number(sa.ema ?? 50) : 45;
-            const hb = (sb.ok || 0) + (sb.fail || 0) > 0 ? Number(sb.ema ?? 50) : 45;
+            const totA = Number(sa.ok || 0) + Number(sa.fail || 0);
+            const totB = Number(sb.ok || 0) + Number(sb.fail || 0);
+            if (totA === 0 && totB === 0) return Number(a.priority || 50) - Number(b.priority || 50);
+            const ha = totA > 0 ? Number(sa.ema ?? 50) : 45;
+            const hb = totB > 0 ? Number(sb.ema ?? 50) : 45;
             if (Math.abs(hb - ha) >= 2) return hb - ha;
             return Number(sa.avgMs || 9999) - Number(sb.avgMs || 9999);
           });
@@ -2176,7 +2330,7 @@ export default {
           return json({ ok: true, order: ranked.map((s, idx) => ({ id: s.id, priority: (idx + 1) * 10 })) });
         }
         if (path === "/api/admin/stats" && request.method === "GET") {
-          const [sCount, bCount, cCount, lCount, cats, srcs, charts, settingsRes] = await Promise.all([
+          const [sCount, bCount, cCount, lCount, cats, srcs, charts, settingsRes, pendingRpt] = await Promise.all([
             env.DB.prepare("SELECT COUNT(*) AS c FROM songs WHERE is_blocked=0").first(),
             env.DB.prepare("SELECT COUNT(*) AS c FROM songs WHERE is_blocked=1").first(),
             env.DB.prepare("SELECT COUNT(*) AS c FROM charts").first(),
@@ -2184,11 +2338,12 @@ export default {
             env.DB.prepare("SELECT category, COUNT(*) AS c FROM songs WHERE is_blocked=0 GROUP BY category ORDER BY c DESC").all(),
             env.DB.prepare("SELECT * FROM sources ORDER BY priority ASC").all(),
             env.DB.prepare("SELECT id,title,category,sort_order FROM charts ORDER BY sort_order ASC").all(),
-            env.DB.prepare("SELECT key, value FROM settings WHERE key IN ('junk_words','sub_mode','player_debug','resolve_timeout_ms','source_stats','sync_enabled','sync_lrc_limit','sync_chart_max','last_sync_at','last_sync_summary')").all(),
+            env.DB.prepare("SELECT key, value FROM settings WHERE key IN ('junk_words','sub_mode','player_debug','resolve_timeout_ms','source_stats','sync_enabled','sync_lrc_limit','sync_chart_max','last_sync_at','last_sync_summary','report_threshold')").all(),
+            env.DB.prepare("SELECT COUNT(*) AS c FROM reports WHERE status = 'pending'").first().catch(() => ({ c: 0 })),
           ]);
           const kv = Object.fromEntries((settingsRes.results || []).map((r) => [r.key, r.value]));
           return json({
-            stats: { songs: sCount?.c || 0, blocked: bCount?.c || 0, charts: cCount?.c || 0, lyrics: lCount?.c || 0 },
+            stats: { songs: sCount?.c || 0, blocked: bCount?.c || 0, charts: cCount?.c || 0, lyrics: lCount?.c || 0, pendingReports: pendingRpt?.c || 0 },
             categories: cats.results || [],
             sources: srcs.results || [],
             sourceStats: parseSourceStats(kv.source_stats),
@@ -2197,6 +2352,7 @@ export default {
             subMode: kv.sub_mode || "fusion",
             playerDebug: kv.player_debug === "1",
             resolveTimeoutMs: Math.max(3000, Math.min(25000, Number(kv.resolve_timeout_ms || 12000) || 12000)),
+            reportThreshold: Math.max(0, Math.min(10, Number(kv.report_threshold ?? 2))),
             syncConfig: { enabled: kv.sync_enabled !== "0", lrcLimit: Number(kv.sync_lrc_limit ?? 450), chartMax: Number(kv.sync_chart_max ?? 120), lastSyncAt: Number(kv.last_sync_at || 0), lastSyncSummary: kv.last_sync_summary || "暂无同步记录" },
             accessToken: String(env.ACCESS_TOKEN || "").trim(),
           });
@@ -2262,8 +2418,19 @@ export default {
           let updated = 0, lastId = afterId; const logs = [], now = Math.floor(Date.now() / 1000);
           for (const s of batch) {
             lastId = s.id; const ids = JSON.parse(s.source_ids_json || "{}");
-            const live = await fetchLiveLyric(ids.netease ? "netease" : ids.msr ? "msr" : "", ids.netease || ids.msr || "", s.title, s.artist, s.duration || 0, ids);
-            if (live.lrc && live.lrc.length > 10) { await env.DB.prepare("UPDATE songs SET lyric_lrc=?, lyric_trans=?, updated_at=? WHERE id=?").bind(live.lrc, live.trans, now, s.id).run(); updated++; logs.push(`✓ #${s.id} ${s.title} (${live.source})`); }
+            if (Number(ids.lrc_blocked || 0) === 1) { logs.push(`- #${s.id} ${s.title} (已报停抓)`); continue; }
+            const live = await fetchLiveLyric(
+              ids.netease ? "netease" : ids.msr ? "msr" : "",
+              ids.netease || ids.msr || "",
+              s.title, s.artist, s.duration || 0, ids,
+              Array.isArray(ids.bad_lrc_sources) ? ids.bad_lrc_sources : [],
+              Array.isArray(ids.bad_lrc_fps) ? ids.bad_lrc_fps : []
+            );
+            if (live.lrc && live.lrc.length > 10) {
+              ids.lrc_source = live.source || "";
+              await env.DB.prepare("UPDATE songs SET lyric_lrc=?, lyric_trans=?, source_ids_json=?, updated_at=? WHERE id=?").bind(live.lrc, live.trans, JSON.stringify(ids), now, s.id).run();
+              updated++; logs.push(`✓ #${s.id} ${s.title} (${live.source})`);
+            }
             else logs.push(`- #${s.id} ${s.title} (未匹配)`);
           }
           return json({ done: batch.length < 10, processed: batch.length, updated, lastId, logs });
@@ -2304,6 +2471,7 @@ export default {
           if (b.syncEnabled !== undefined) pairs.push(["sync_enabled", b.syncEnabled ? "1" : "0"]);
           if (b.syncLrcLimit !== undefined) pairs.push(["sync_lrc_limit", String(Math.max(0, Number(b.syncLrcLimit) || 0))]);
           if (b.syncChartMax !== undefined) pairs.push(["sync_chart_max", String(Math.max(10, Number(b.syncChartMax) || 120))]);
+          if (b.reportThreshold !== undefined) pairs.push(["report_threshold", String(Math.max(0, Math.min(10, Math.floor(Number(b.reportThreshold) || 0))))]);
           if (pairs.length) {
             await env.DB.batch(pairs.map(([k, v]) => env.DB.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(k, v)));
             invalidateCfgCache();
@@ -2341,6 +2509,45 @@ export default {
           else if (src.type === "bili") { testUrl = `${(src.endpoint || "https://api.bilibili.com").replace(/\/$/, "")}/x/frontend/finger/spi`; hdrs.Referer = "https://www.bilibili.com/"; }
           try { const r = await fetchTimeout(testUrl, { headers: hdrs }, 5000); return json({ ok: r.ok, status: r.status, ms: Date.now() - t0 }); }
           catch (e) { return json({ ok: false, error: e.message, ms: Date.now() - t0 }); }
+        }
+        if (path === "/api/admin/reports" && request.method === "GET") {
+          const status = (url.searchParams.get("status") || "all").trim();
+          const type = (url.searchParams.get("type") || "all").trim();
+          const conds = [], params = [];
+          if (status !== "all") { conds.push("status = ?"); params.push(status); }
+          if (type !== "all") { conds.push("report_type = ?"); params.push(type); }
+          const where = conds.length ? "WHERE " + conds.join(" AND ") : "";
+          const { results } = await env.DB.prepare(`SELECT * FROM reports ${where} ORDER BY updated_at DESC LIMIT 120`).bind(...params).all().catch(() => ({ results: [] }));
+          return json({ reports: results || [] });
+        }
+        if (path === "/api/admin/report/action" && request.method === "POST") {
+          const b = await request.json().catch(() => ({}));
+          const normKey = String(b.normKey || "").trim();
+          const reportType = String(b.reportType || "").trim();
+          const action = String(b.action || "").trim();
+          if (!normKey || !["song", "lyric"].includes(reportType)) return json({ error: "参数无效" }, 400);
+          const row = await env.DB.prepare("SELECT * FROM reports WHERE norm_key = ? AND report_type = ?").bind(normKey, reportType).first();
+          const nowSec = Math.floor(Date.now() / 1000);
+          if (action === "approve") {
+            const res = await applyReportEffect(env, ctx, normKey, reportType, {
+              title: row?.title || "", artist: row?.artist || "", reason: row?.reason || "", persist: true,
+            });
+            await env.DB.prepare("UPDATE reports SET status = 'active', updated_at = ? WHERE norm_key = ? AND report_type = ?").bind(nowSec, normKey, reportType).run();
+            return json({ ok: true, switched: Boolean(res?.switched), lyric_source: res?.lyric_source || "" });
+          }
+          if (action === "restore" || action === "protect") {
+            await revertReportEffect(env, normKey, reportType);
+            await env.DB.prepare("DELETE FROM report_votes WHERE norm_key = ? AND report_type LIKE ?").bind(normKey, reportType === "lyric" ? "lyric%" : "song").run();
+            await env.DB.prepare("UPDATE reports SET status = ?, vote_count = 0, updated_at = ? WHERE norm_key = ? AND report_type = ?")
+              .bind(action === "protect" ? "protected" : "ignored", nowSec, normKey, reportType).run();
+            return json({ ok: true });
+          }
+          if (action === "delete") {
+            await env.DB.prepare("DELETE FROM report_votes WHERE norm_key = ? AND report_type LIKE ?").bind(normKey, reportType === "lyric" ? "lyric%" : "song").run();
+            await env.DB.prepare("DELETE FROM reports WHERE norm_key = ? AND report_type = ?").bind(normKey, reportType).run();
+            return json({ ok: true });
+          }
+          return json({ error: "未知操作" }, 400);
         }
         return json({ error: "Unknown admin route" }, 404);
       }
@@ -2519,9 +2726,10 @@ export default {
 
             const nextOffset = initialArtistPage?.ok ? Number(initialArtistPage.nextOffset || 0) : liveSongs.length;
             const hasMore = Boolean((initialArtistPage?.ok && initialArtistPage.hasMore) || liveSongs.length >= 40 || gdMeta.rawCount >= 18 || miguSongs.length >= 12);
-            const okCache = albums.length > 0 && mergedSongs.length >= 15;
+            const visibleSongs = await filterBlockedSongs(env, mergedSongs);
+            const okCache = albums.length > 0 && visibleSongs.length >= 15;
             return json(
-              { artist: name || official.artistName, artistId: pagingArtistId, page, nextOffset, hasMore, songs: mergedSongs, albums, ...(debugLog ? { _debug: debugLog } : {}) },
+              { artist: name || official.artistName, artistId: pagingArtistId, page, nextOffset, hasMore, songs: visibleSongs, albums, ...(debugLog ? { _debug: debugLog } : {}) },
               200,
               (okCache && !debugLog) ? { "Cache-Control": `public, max-age=${ttl}` } : { "X-Skip-Cache": "1", "Cache-Control": "no-store" }
             );
@@ -2545,7 +2753,7 @@ export default {
             if (debugLog) debugLog.push(`p${page}_fallback:ne=${live.length},gd=${gdMeta.songs.length},mg=${miguSongs.length},merged=${batch.length}`);
             pageData = { songs: batch, hasMore: batch.length > 0 && (live.length >= 40 || gdMeta.rawCount >= 18 || miguSongs.length >= 12), nextOffset: requestedOffset + live.length, rawCount: live.length + gdMeta.rawCount + miguSongs.length, ok: true };
           }
-          const songs = pageData.songs || [];
+          const songs = await filterBlockedSongs(env, pageData.songs || []);
           const hasMore = Boolean(pageData.hasMore && songs.length);
           return json({ artist: name, artistId, page, nextOffset: pageData.nextOffset, hasMore, songs, albums: [], ...(debugLog ? { _debug: debugLog } : {}) }, 200, (songs.length && !debugLog) ? { "Cache-Control": `public, max-age=${ttl}` } : { "X-Skip-Cache": "1", "Cache-Control": "no-store" });
         };
@@ -2638,9 +2846,10 @@ export default {
           for (const item of live) if (!seen.has(item.norm_key)) { seen.add(item.norm_key); merged.push(item); }
           for (const item of gdMeta.songs) if (!seen.has(item.norm_key)) { seen.add(item.norm_key); merged.push(item); }
           for (const item of miguLive) if (!seen.has(item.norm_key)) { seen.add(item.norm_key); merged.push(item); }
-          if (debugLog) debugLog.push(`migu:${miguLive.length}`, `total:${merged.length}`);
-          const headers = (merged.length && !debugLog) ? { "Cache-Control": `public, max-age=${ttl}` } : { "X-Skip-Cache": "1", "Cache-Control": "no-store" };
-          return json({ page, hasMore: live.length >= 30 || gdMeta.rawCount >= 20 || miguLive.length >= 12 || merged.length >= 30, songs: merged, ...(debugLog ? { _debug: debugLog } : {}) }, 200, headers);
+          const visibleMerged = await filterBlockedSongs(env, merged);
+          if (debugLog) debugLog.push(`migu:${miguLive.length}`, `total:${visibleMerged.length}`);
+          const headers = (visibleMerged.length && !debugLog) ? { "Cache-Control": `public, max-age=${ttl}` } : { "X-Skip-Cache": "1", "Cache-Control": "no-store" };
+          return json({ page, hasMore: live.length >= 30 || gdMeta.rawCount >= 20 || miguLive.length >= 12 || merged.length >= 30, songs: visibleMerged, ...(debugLog ? { _debug: debugLog } : {}) }, 200, headers);
         };
         if (debugAllowed) return runSearch(0);
         return withEdgeCache(ctx, `/search/${encodeURIComponent(q)}/${page}`, 300, runSearch);
@@ -2670,25 +2879,143 @@ export default {
           if (song) id = song.id;
         }
         if (song) {
+          if (Number(song.is_blocked) === 1) {
+            return json({ song: { id: song.id, norm_key: song.norm_key, title: song.title, artist: song.artist, is_blocked: 1, lyric_lrc: "", lyric_trans: "", lyric_source: "song_blocked" } });
+          }
           const nowSec = Math.floor(Date.now() / 1000);
           ctx.waitUntil(maybeCleanupExpiredLyrics(env));
+          const ids = JSON.parse(song.source_ids_json || "{}");
+          if (Number(ids.lrc_blocked || 0) === 1) {
+            return json({ song: { ...song, lyric_lrc: "", lyric_trans: "", cover: httpsCover(song.cover), lyric_source: "reported_blocked" } });
+          }
           if (song.lyric_lrc && song.lyric_lrc.trim().length > 10) {
             if (nowSec - Number(song.updated_at || 0) >= 86400) {
               ctx.waitUntil(env.DB.prepare("UPDATE songs SET updated_at = ? WHERE id = ?").bind(nowSec, song.id).run().catch(() => {}));
             }
-            return json({ song: { ...song, cover: httpsCover(song.cover), lyric_source: "d1_cache" } });
+            return json({ song: { ...song, cover: httpsCover(song.cover), lyric_source: "d1_cache", lyric_origin: ids.lrc_source || "" } });
           }
-          const ids = JSON.parse(song.source_ids_json || "{}");
           if (["netease", "msr", "migu", "kuwo"].includes(extSrc) && extId && !ids[extSrc]) ids[extSrc] = extId;
-          const live = await fetchLiveLyric(extSrc || (ids.netease ? "netease" : ids.msr ? "msr" : ""), extId || ids.netease || ids.msr || "", song.title || title, song.artist || artist, song.duration || Number(url.searchParams.get("duration") || 0), ids);
+          const excludeSources = Array.isArray(ids.bad_lrc_sources) ? ids.bad_lrc_sources : [];
+          const excludeFps = Array.isArray(ids.bad_lrc_fps) ? ids.bad_lrc_fps : [];
+          const live = await fetchLiveLyric(
+            extSrc || (ids.netease ? "netease" : ids.msr ? "msr" : ""),
+            extId || ids.netease || ids.msr || "",
+            song.title || title,
+            song.artist || artist,
+            song.duration || Number(url.searchParams.get("duration") || 0),
+            ids,
+            excludeSources,
+            excludeFps
+          );
           if (live.lrc && live.lrc.length > 10) {
             song.lyric_lrc = live.lrc; song.lyric_trans = live.trans;
-            ctx.waitUntil(env.DB.prepare("UPDATE songs SET lyric_lrc = ?, lyric_trans = ?, updated_at = ? WHERE id = ?").bind(live.lrc, live.trans || "", Math.floor(Date.now() / 1000), song.id).run());
+            ids.lrc_source = live.source || "";
+            delete ids.lrc_blocked;
+            ctx.waitUntil(env.DB.prepare("UPDATE songs SET lyric_lrc = ?, lyric_trans = ?, source_ids_json = ?, updated_at = ? WHERE id = ?")
+              .bind(live.lrc, live.trans || "", JSON.stringify(ids), nowSec, song.id).run());
           }
           return json({ song: { ...song, cover: httpsCover(song.cover), lyric_source: live.source || "" } });
         }
         const live = await fetchLiveLyric(extSrc, extId, title, artist, Number(url.searchParams.get("duration") || 0), {});
         return json({ song: { id: 0, lyric_lrc: live.lrc, lyric_trans: live.trans, lyric_source: live.source || "" } });
+      }
+
+      if (path === "/api/report" && request.method === "POST") {
+        const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+        const rateErr = checkReportRateLimit(ip);
+        if (rateErr) return json({ error: rateErr }, 429);
+
+        const body = await request.json().catch(() => ({}));
+        const reportType = String(body.reportType || "").trim();
+        if (!["song", "lyric"].includes(reportType)) return json({ error: "不支持的报错类型" }, 400);
+
+        const songId = /^\d+$/.test(String(body.songId || "")) ? Number(body.songId) : 0;
+        let title = String(body.title || "").trim().slice(0, 120);
+        let artist = String(body.artist || "").trim().slice(0, 120);
+        const album = String(body.album || "").trim().slice(0, 120);
+        const cover = String(body.cover || "").trim().slice(0, 400);
+        const duration = Math.max(0, Math.min(7200, Number(body.duration || 0)));
+        const extSource = String(body.ext_source || "").trim().toLowerCase().slice(0, 20);
+        const extId = String(body.ext_id || "").trim().slice(0, 64);
+        const badLrcSource = String(body.badLrcSource || "").trim().slice(0, 40);
+        const reason = String(body.reason || "").trim().slice(0, 60);
+        const note = String(body.note || "").trim().slice(0, 180);
+
+        let songRow = songId > 0 ? await env.DB.prepare("SELECT * FROM songs WHERE id = ?").bind(songId).first() : null;
+        if (songRow) { title = songRow.title; artist = songRow.artist; }
+        if (!title) return json({ error: "缺少歌曲信息" }, 400);
+        const normKey = songRow?.norm_key || String(body.norm_key || "").trim() || makeNormKey(title, artist);
+
+        const existing = await env.DB.prepare("SELECT * FROM reports WHERE norm_key = ? AND report_type = ?").bind(normKey, reportType).first();
+        if (existing?.status === "protected") {
+          return json({ ok: true, protected: true, effective: false, message: "该条目已受管理员保护，不会自动修改" });
+        }
+
+        const ua = request.headers.get("User-Agent") || "";
+        const secret = String(env.ADMIN_PASSWORD || env.ACCESS_TOKEN || "mh_rpt_salt").trim();
+        const reporterHash = (await hmacSha256Hex("mh_rpt_v1:" + secret, `${ip}|${ua.slice(0, 48)}`)).slice(0, 16);
+        const voteKey = reportType === "lyric" ? ("lyric:" + (badLrcSource || "d1")) : "song";
+        const dup = await env.DB.prepare("SELECT 1 FROM report_votes WHERE norm_key = ? AND report_type = ? AND reporter_hash = ?")
+          .bind(normKey, voteKey, reporterHash).first();
+        if (dup) {
+          return json({ ok: true, duplicate: true, effective: false, count: existing?.vote_count || 1, message: "你已对当前版本提交过报错，无需重复点击" });
+        }
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        await env.DB.prepare("INSERT INTO report_votes (norm_key, report_type, reporter_hash, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING")
+          .bind(normKey, voteKey, reporterHash, nowSec).run();
+
+        const newCount = Number(existing?.vote_count || 0) + 1;
+        const threshold = await getReportThreshold(env);
+        const isAdm = await checkAdmin(request, env);
+        const shouldActivate = isAdm || (threshold > 0 && newCount >= threshold);
+        const newStatus = shouldActivate ? "active" : "pending";
+
+        const effectRes = await applyReportEffect(env, ctx, normKey, reportType, {
+          title, artist, album, cover, duration, extSource, extId, badLrcSource, reason, persist: shouldActivate,
+        });
+        const targetSongId = effectRes?.song?.id || songRow?.id || songId || 0;
+
+        await env.DB.prepare(
+          `INSERT INTO reports (norm_key, report_type, song_id, title, artist, reason, note, vote_count, status, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(norm_key, report_type) DO UPDATE SET
+             song_id = CASE WHEN excluded.song_id > 0 THEN excluded.song_id ELSE reports.song_id END,
+             reason = CASE WHEN excluded.reason != '' THEN excluded.reason ELSE reports.reason END,
+             note = CASE WHEN excluded.note != '' THEN excluded.note ELSE reports.note END,
+             vote_count = excluded.vote_count,
+             status = excluded.status,
+             updated_at = excluded.updated_at`
+        ).bind(normKey, reportType, targetSongId, title, artist, reason, note, newCount, newStatus, nowSec).run();
+
+        if (reportType === "lyric") {
+          const msg = effectRes.switched
+            ? (shouldActivate ? `已切换为「${effectRes.lyric_source}」版歌词并更新缓存` : `已为你重抓「${effectRes.lyric_source}」版歌词（全库待 ${newCount}/${threshold || "审核"} 确认）`)
+            : (shouldActivate ? "暂未找到其他版本歌词，已暂停抓取该曲歌词" : "暂未找到其他版本歌词，已记录你的反馈");
+          return json({
+            ok: true,
+            effective: shouldActivate,
+            switched: Boolean(effectRes.switched),
+            lyric_lrc: effectRes.lyric_lrc || "",
+            lyric_trans: effectRes.lyric_trans || "",
+            lyric_source: effectRes.lyric_source || "",
+            count: newCount,
+            threshold,
+            status: newStatus,
+            message: msg,
+          });
+        }
+
+        return json({
+          ok: true,
+          effective: shouldActivate,
+          count: newCount,
+          threshold,
+          status: newStatus,
+          message: shouldActivate
+            ? "报错已生效，后续不再抓取该歌曲"
+            : `已记录报错 (${newCount}/${threshold || "审核"})，达到阈值或审核后将停止抓取`,
+        });
       }
 
       if (path === "/api/play") {
@@ -2709,7 +3036,7 @@ export default {
           if (song) id = song.id;
         }
         if (!song) return json({ error: "not found" }, 404);
-        if (Number(song.is_blocked) === 1) return json({ error: "该歌曲已被管理员屏蔽" }, 403);
+        if (Number(song.is_blocked) === 1) return json({ error: "该歌曲已被屏蔽或报错停抓" }, 403);
 
         const storedIds = JSON.parse(song.source_ids_json || "{}"); let idsChanged = false;
         if (["netease", "migu"].includes(incomingSource) && /^\d+$/.test(incomingExtId) && String(storedIds[incomingSource] || "") !== incomingExtId) { storedIds[incomingSource] = incomingExtId; idsChanged = true; }
