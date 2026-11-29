@@ -92,6 +92,7 @@ export const PLAYER_HTML = `<!DOCTYPE html>
   .search-wrap input:focus, .inline-input:focus{border-color:var(--acc);}
   .btn{background:var(--acc);color:var(--acc-text);border:none;padding:7px 13px;border-radius:999px;font-weight:600;font-size:12px;cursor:pointer;white-space:nowrap;transition:opacity .15s;}
   .btn:hover{opacity:.9;}
+  .btn:disabled{opacity:.45;cursor:not-allowed;}
   .btn.ghost{background:var(--input-bg);color:var(--text);border:1px solid var(--line);}
   .btn.danger{background:#ef4444;color:#fff;}
   .btn.sm{padding:5px 10px;font-size:11.5px;}
@@ -199,6 +200,7 @@ export const PLAYER_HTML = `<!DOCTYPE html>
   .modal-row{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:8px;}
   .pick-item{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--panel);margin-bottom:8px;cursor:pointer;}
   .pick-item:hover{background:var(--hover);border-color:var(--acc);}
+  .rpt-hint{padding:9px 11px;border-radius:10px;background:var(--panel);border:1px solid var(--line);font-size:12px;color:var(--muted);line-height:1.45;margin-bottom:10px;}
 
   /* 可隐藏实时调试浮窗 */
   .dbg-panel{position:fixed;right:16px;bottom:88px;width:min(620px,calc(100vw - 24px));height:min(540px,70vh);background:var(--modal-bg);border:1px solid var(--line);border-radius:16px;box-shadow:0 20px 54px rgba(0,0,0,.45);z-index:75;display:none;flex-direction:column;overflow:hidden;}
@@ -287,6 +289,7 @@ export const PLAYER_HTML = `<!DOCTYPE html>
               <button class="src-item" onclick="toggleCurFav()" id="sFavBtn">&#9825; 收藏</button>
               <button class="src-item" onclick="addCurToSheet()">+ 歌单</button>
               <button class="src-item" onclick="downloadCur()">⬇ 下载</button>
+              <button class="src-item" onclick="openReportModal()" id="sReportBtn">⚠️ 报错</button>
               <button class="src-item" id="sDislikeBtn" style="display:none;" onclick="dislikeCur()">👎 不喜欢</button>
               <button class="src-item m-only" onclick="toggleMobileStage(false)">返回列表</button>
             </div>
@@ -366,6 +369,7 @@ var dbgPlayHeader = "", dbgPlayLogs = [], dbgApiLogs = [];
 var chartsCache = [], artistsCache = [], albumsCache = [], searchedArtists = [], radioStations = [], recSheets = [];
 var artistCat = "全部", chartCat = "全部", albumQuery = "华语经典", artistSearchKw = "";
 var viewSongs = [], playQueue = [], curIdx = -1, curSong = null, lrcRows = [], timerId = null, stopAfterCurrent = false;
+var curLrcRaw = "", curLrcSource = "";
 var playMode = localStorage.getItem("mh_mode") || "loop";
 var candidates = [], curCandIdx = -1, playSeq = 0, autoWaitMeta = false, cloudDone = false, cloudStarted = false;
 var curTabName = "discover", backTarget = "discover", lastSharedData = null;
@@ -617,6 +621,114 @@ function toggleTheme() {
   toast(next === "light" ? "已切换为浅色主题" : "已切换为深色主题");
 }
 syncThemeBtn();
+
+// -------- 歌曲 / 歌词报错（二次确认防误触） --------
+var rptState = { type: "lyric", reason: "歌词内容不对" };
+var RPT_REASONS = {
+  song: ["无法播放", "只有30秒试听", "歌曲不对/翻唱", "音频损坏/杂音"],
+  lyric: ["歌词内容不对", "时间轴严重错位", "乱码或不完整", "缺少翻译/纯文本"]
+};
+function openReportModal(defaultType) {
+  if (!curSong) return toast("请先选择一首歌曲");
+  rptState.type = (defaultType === "song" || defaultType === "lyric") ? defaultType : "lyric";
+  rptState.reason = RPT_REASONS[rptState.type][0];
+  renderReportModal();
+}
+function setReportType(t) {
+  rptState.type = t;
+  rptState.reason = RPT_REASONS[t][0];
+  renderReportModal();
+}
+function setReportReason(idx) {
+  var list = RPT_REASONS[rptState.type] || [];
+  if (list[idx]) rptState.reason = list[idx];
+  renderReportModal();
+}
+function renderReportModal() {
+  var isLyric = rptState.type === "lyric";
+  var reasons = RPT_REASONS[rptState.type] || [];
+  var noteEl = document.getElementById("rptNoteIn");
+  var oldNote = noteEl ? noteEl.value : "";
+  var lrcInfo = curLrcSource ? ("当前词源：<b>" + esc(curLrcSource) + "</b>") : "当前暂无同步词源";
+  var hintHtml = isLyric
+    ? (lrcInfo + "。提交后将排除当前出错版本，并立即尝试重抓其他版本歌词。")
+    : "用于反馈歌曲本身不可用或版本错误。达到后台阈值或审核后，后续将不再抓取和播放该歌曲。";
+  var pillsHtml = reasons.map(function(r, idx) {
+    return '<button type="button" class="pill' + (rptState.reason === r ? " active" : "") + '" onclick="setReportReason(' + idx + ')">' + esc(r) + '</button>';
+  }).join("");
+
+  openModal(
+    '<h3>⚠️ 问题报错：' + esc(curSong.title) + '</h3>' +
+    '<div style="font-size:12px;color:var(--muted);margin-bottom:10px;">歌手：' + esc(curSong.artist || "未知歌手") + '</div>' +
+    '<div class="pills" style="margin-bottom:10px;">' +
+    '<button type="button" class="pill' + (isLyric ? " active" : "") + '" onclick="setReportType(\\'lyric\\')">📝 歌词报错（重抓其他版）</button>' +
+    '<button type="button" class="pill' + (!isLyric ? " active" : "") + '" onclick="setReportType(\\'song\\')">🎵 歌曲报错（停抓该曲）</button>' +
+    '</div>' +
+    '<div class="rpt-hint">' + hintHtml + '</div>' +
+    '<div style="font-size:12px;color:var(--muted);margin-bottom:6px;">请选择具体原因（防误触确认）：</div>' +
+    '<div class="pills" style="margin-bottom:10px;">' + pillsHtml + '</div>' +
+    '<input id="rptNoteIn" maxlength="120" value="' + esc(oldNote) + '" placeholder="补充说明（选填，例如：实际播成某翻唱版）" />' +
+    '<div class="modal-row"><button class="btn ghost" onclick="closeModal()">取消</button><button class="btn danger" id="rptSubmitBtn" onclick="submitReport()">' + (isLyric ? "确认报错并重抓歌词" : "确认提交歌曲报错") + '</button></div>'
+  );
+}
+function submitReport() {
+  if (!curSong) return closeModal();
+  var btn = document.getElementById("rptSubmitBtn");
+  if (btn) { btn.disabled = true; btn.textContent = rptState.type === "lyric" ? "正在重抓其他歌词..." : "正在提交..."; }
+  var note = (document.getElementById("rptNoteIn")?.value || "").trim();
+  var payload = {
+    reportType: rptState.type,
+    songId: curSong.id || 0,
+    norm_key: curSong.norm_key || "",
+    title: curSong.title || "",
+    artist: curSong.artist || "",
+    album: curSong.album || "",
+    cover: curSong.cover || "",
+    duration: curSong.duration || 0,
+    ext_source: curSong.ext_source || "",
+    ext_id: curSong.ext_id || "",
+    badLrcSource: curLrcSource || "",
+    reason: rptState.reason || "",
+    note: note
+  };
+  api("/api/report", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })
+    .then(function(d) {
+      if (!d || d.error) {
+        if (btn) { btn.disabled = false; btn.textContent = rptState.type === "lyric" ? "确认报错并重抓歌词" : "确认提交歌曲报错"; }
+        return toast((d && d.error) || "提交失败");
+      }
+      closeModal();
+      if (rptState.type === "lyric") {
+        if (d.switched && d.lyric_lrc) {
+          curLrcRaw = d.lyric_lrc;
+          curLrcSource = d.lyric_source || "";
+          parseLrc(d.lyric_lrc, d.lyric_trans || "");
+          if (isDebugActive()) dbgLogPlay("ok", "歌词换源", "已切换至「" + (d.lyric_source || "新版") + "」", d.message || "");
+        } else if (d.lyric_source === "reported_blocked") {
+          curLrcRaw = "";
+          curLrcSource = "reported_blocked";
+          lrcEl.innerHTML = '<div class="lrc-row">暂未找到其他可用版本歌词（已暂停抓取）</div>';
+        }
+        toast(d.message || "已处理歌词报错", 3600);
+        return;
+      }
+      toast(d.message || "已提交歌曲报错", 3600);
+      if (d.effective && curSong) {
+        if (isDebugActive()) dbgLogPlay("warn", "歌曲报错", "已生效停抓", curSong.title + " - " + curSong.artist);
+        if (curIdx >= 0 && curIdx < playQueue.length) {
+          playQueue.splice(curIdx, 1);
+          if (playQueue.length) { playQueueIdx(Math.min(curIdx, playQueue.length - 1)); return; }
+        }
+        curIdx = -1; curSong = null;
+        audio.pause(); audio.removeAttribute("src"); audio.load(); setPlayIcon(false);
+        document.getElementById("dTitle").textContent = "未播放";
+        document.getElementById("dArtist").textContent = "该歌曲已报错停抓";
+      }
+    }).catch(function(e) {
+      if (btn) { btn.disabled = false; btn.textContent = rptState.type === "lyric" ? "确认报错并重抓歌词" : "确认提交歌曲报错"; }
+      toast("提交失败：" + ((e && e.message) || "网络异常"));
+    });
+}
 
 // -------- 下载管理器 --------
 var hasFsApi = typeof window.showDirectoryPicker === "function";
@@ -1430,6 +1542,13 @@ function fetchCloudPlay(s, seq, immediate, reason) {
     } else if (dbgOn && res.trace) {
       dbgLogPlay(res.error ? "err" : "ok", "云端Trace", "T" + (res.tier || "?") + " (" + (Date.now() - t0) + "ms)", res.trace.join(" | "));
     }
+    if (res.error && String(res.error).indexOf("屏蔽") >= 0) {
+      candidates = []; curCandIdx = -1; renderSrcBar();
+      audio.pause(); audio.removeAttribute("src"); audio.load(); setPlayIcon(false);
+      document.getElementById("dArtist").textContent = s.artist + " · " + res.error;
+      toast(res.error);
+      return;
+    }
     if (!res.error && res.url) {
       addCandidate(seq, { label: "云端(" + (res.source || "ok") + ")", url: res.needProxy ? res.proxyUrl : res.url, rawUrl: res.url, rawSrc: res.source || "", isTrial: false, cloudSource: res.source || "" });
     } else if (!candidates.length) {
@@ -1480,6 +1599,7 @@ function fetchAllCloudSources(s, seq) {
 function playQueueIdx(idx) {
   if (idx < 0 || idx >= playQueue.length) return;
   curIdx = idx; var s = playQueue[idx]; curSong = s;
+  curLrcRaw = ""; curLrcSource = "";
   playSeq++; var seq = playSeq; candidates = []; curCandIdx = -1; autoWaitMeta = false; cloudDone = false; cloudStarted = false; allCloudSeq = 0;
   audio.pause(); audio.removeAttribute("src"); audio.load(); setPlayIcon(false);
 
@@ -1510,7 +1630,23 @@ function playQueueIdx(idx) {
   api("/api/song?id=" + (s.id || 0) + "&ext_source=" + encodeURIComponent(s.ext_source || "") + "&ext_id=" + encodeURIComponent(s.ext_id || "") + "&title=" + encodeURIComponent(s.title || "") + "&artist=" + encodeURIComponent(s.artist || "") + "&album=" + encodeURIComponent(s.album || "") + "&cover=" + encodeURIComponent(s.cover || "") + "&duration=" + (s.duration || 0)).then(function(d) {
     if (seq === playSeq && d && d.song) {
       if (d.song.id && !s.id) s.id = d.song.id;
-      if (isDebugActive()) dbgLogPlay(d.song.lyric_lrc ? "ok" : "warn", "歌词", d.song.lyric_lrc ? ("命中(" + (d.song.lyric_source || "ok") + ")，已缓存至 D1 #" + (d.song.id || 0)) : "全网未匹配到歌词", "");
+      if (d.song.is_blocked || d.song.lyric_source === "song_blocked") {
+        candidates = []; curCandIdx = -1; renderSrcBar();
+        audio.pause(); audio.removeAttribute("src"); audio.load(); setPlayIcon(false);
+        document.getElementById("dArtist").textContent = s.artist + " · 该歌曲已被屏蔽或报错停抓";
+        lrcEl.innerHTML = '<div class="lrc-row">该歌曲已被屏蔽或报错停抓</div>';
+        toast("该歌曲已被屏蔽或报错停抓");
+        return;
+      }
+      if (d.song.lyric_source === "reported_blocked") {
+        curLrcRaw = ""; curLrcSource = "reported_blocked";
+        if (isDebugActive()) dbgLogPlay("warn", "歌词", "所有词源均无其他版本，已暂停抓取", "");
+        lrcEl.innerHTML = '<div class="lrc-row">暂未找到其他可用版本歌词（已暂停抓取）</div>';
+        return;
+      }
+      curLrcRaw = d.song.lyric_lrc || "";
+      curLrcSource = d.song.lyric_origin || d.song.lyric_source || "";
+      if (isDebugActive()) dbgLogPlay(d.song.lyric_lrc ? "ok" : "warn", "歌词", d.song.lyric_lrc ? ("命中(" + (curLrcSource || "ok") + ")，已缓存至 D1 #" + (d.song.id || 0)) : "全网未匹配到歌词", "");
       parseLrc(d.song.lyric_lrc || "", d.song.lyric_trans || "");
     }
   }).catch(function(){});
@@ -1700,4 +1836,4 @@ if (initShare) loadSharedPlaylist(initShare);
 else nav("discover");
 </script>
 </body>
-</html>`
+</html>`;
