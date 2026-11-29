@@ -1973,7 +1973,7 @@ async function collectVKeysAll(song, ids, trace, vkeysBase = "https://api.vkeys.
   return (await Promise.all(tasks)).filter(Boolean);
 }
 
-async function resolveAllPlayUrls(song, quality, env, debugMode = false) {
+async function resolveAllPlayUrls(song, quality, env, debugMode = false, skip = "") {
   const ids = JSON.parse(song.source_ids_json || "{}");
   if (!ids.netease && String(song.ext_source || "").toLowerCase() === "netease" && /^\d+$/.test(String(song.ext_id || ""))) ids.netease = String(song.ext_id);
   if (!ids.migu && String(song.ext_source || "").toLowerCase() === "migu" && /^\d+$/.test(String(song.ext_id || ""))) ids.migu = String(song.ext_id);
@@ -1982,7 +1982,8 @@ async function resolveAllPlayUrls(song, quality, env, debugMode = false) {
   song = { ...song, source_ids_json: JSON.stringify(ids) };
 
   const cfg = await getRuntimeCfg(env), srcMap = new Map(cfg.sources.map((s) => [s.id, s]));
-  const isEnabled = (id) => { const s = srcMap.get(id); return !s || Number(s.enabled) === 1; };
+  const skipSet = new Set(String(skip || "").split(",").map((x) => x.trim()).filter(Boolean));
+  const isEnabled = (id) => { if (skipSet.has(id)) return false; const s = srcMap.get(id); return !s || Number(s.enabled) === 1; };
   const tier = getSongDifficulty(song, ids, 0);
   const totalMs = Math.max(3000, Math.min(25000, Number(cfg.resolveTimeoutMs || 12000)));
   const reqMs = Math.max(2400, Math.min(totalMs - 600, Math.round(totalMs * 0.78)));
@@ -3045,9 +3046,8 @@ export default {
 
         const cfg = await getRuntimeCfg(env), debugAllowed = wantDebug && (await isDebugAllowed(request, env, cfg));
 
-        if (url.searchParams.get("all") === "1") {
-          const allRes = await resolveAllPlayUrls(song, quality, env, debugAllowed);
-          recordSourceOutcomes(env, ctx, allRes.outcomes);
+       if (url.searchParams.get("all") === "1") {
+          const allRes = await resolveAllPlayUrls(song, quality, env, debugAllowed, url.searchParams.get("skip") || "");
           const token = getTokenFromReq(request, pathToken);
           const wrapped = await Promise.all(allRes.sources.map(async (item) => {
             const needProxy = Boolean(item.needProxy || item.url.startsWith("http://"));
