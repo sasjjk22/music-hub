@@ -1572,7 +1572,7 @@ function fetchCloudPlay(s, seq, immediate, reason) {
       return;
     }
     if (!res.error && res.url) {
-      addCandidate(seq, { label: "云端(" + (res.source || "ok") + ")", url: res.needProxy ? res.proxyUrl : res.url, rawUrl: res.url, rawSrc: res.source || "", isTrial: false, cloudSource: res.source || "" });
+      addCandidate(seq, { label: "云端(" + (res.source || "ok") + ")", url: res.needProxy ? res.proxyUrl : res.url, rawUrl: res.url, proxyUrl: res.proxyUrl || "", proxied: Boolean(res.needProxy), rawSrc: res.source || "", isTrial: false, cloudSource: res.source || "" });
     } else if (!candidates.length) {
       document.getElementById("srcBar").innerHTML = '<span style="font-size:11px;color:var(--warn);">暂未匹配到完整源 (' + esc((res.trace || []).join(" | ")) + ')</span> <button class="src-item" onclick="manualFetchAllSources()">重试全源</button>';
       document.getElementById("dArtist").textContent = s.artist + " · 暂无可用完整源";
@@ -1623,6 +1623,8 @@ function fetchAllCloudSources(s, seq) {
         label: "云端(" + it.source + ")",
         url: it.needProxy ? it.proxyUrl : it.url,
         rawUrl: it.url,
+        proxyUrl: it.proxyUrl || "",
+        proxied: Boolean(it.needProxy),
         rawSrc: it.source,
         isTrial: false,
         cloudSource: it.source
@@ -1696,6 +1698,19 @@ audio.addEventListener("error", function() {
   var errNames = { 1: "ABORTED(中断)", 2: "NETWORK(网络错误)", 3: "DECODE(解码失败)", 4: "SRC_NOT_SUPPORTED(格式/CORS/403)" };
   var codeTxt = audio.error ? (errNames[audio.error.code] || ("ERR_" + audio.error.code)) : "UNKNOWN";
   if (isDebugActive() && badC) dbgLogPlay("err", "Audio报错", badC.label + " 加载失败: " + codeTxt, badC.rawUrl || badC.url);
+  if (badC && !badC.proxied) {
+    var fallbackProxy = badC.proxyUrl || ("/api/stream?u=" + encodeURIComponent(badC.rawUrl || badC.url) + "&src=" + encodeURIComponent(badC.rawSrc || badC.label || "") + "&token=" + encodeURIComponent(TOKEN));
+    if (fallbackProxy) {
+      badC.proxied = true;
+      badC.url = fallbackProxy;
+      if (badC.label.indexOf("[代理]") < 0) badC.label += "[代理]";
+      renderSrcBar();
+      if (isDebugActive()) dbgLogPlay("warn", "自动代理重试", badC.label + " 直连失败，改走 /api/stream 代理", fallbackProxy);
+      autoWaitMeta = true;
+      audio.src = fallbackProxy;
+      return;
+    }
+  }
   if (curCandIdx >= 0 && curCandIdx + 1 < candidates.length) {
     pickCandidate(curCandIdx + 1, false);
     return;
