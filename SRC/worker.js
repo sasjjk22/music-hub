@@ -1299,129 +1299,73 @@ async function raceKuwoAll(song, ids, trace, junkWords = DEFAULT_JUNK_WORDS, tie
   throw new Error("kw_fail");
 }
 
-async function fetchGdTrackUrl(base, hdrs, plat, trackId, song, reqMs, trace, tryBrs = ["320", "192"]) {
-  const minKb = song.duration >= 90 ? Math.max(320, Math.round(song.duration * 4.5)) : 320;
-  for (const br of tryBrs) {
-    const uUrl = `${base}&types=url&source=${plat}&id=${encodeURIComponent(trackId)}&br=${br}`;
-    pushDebugTrace(trace, `gd:${plat}:url=${uUrl}`);
-    const ur = await fetchTimeout(uUrl, { headers: hdrs }, reqMs);
-    if (!ur.ok) {
-      if (ur.status === 503 || ur.status === 429) throw new Error(`url_http_${ur.status}`);
-      continue;
-    }
-    const uct = (ur.headers.get("content-type") || "").toLowerCase();
-    if (uct && !uct.includes("json")) continue;
-    const d = await ur.json();
-    if (!isBasicAudioUrl(d?.url)) continue;
-    const sizeKb = Number(d?.size || 0);
-    if (sizeKb > 0 && song.duration >= 90 && sizeKb < minKb) {
-      pushDebugTrace(trace, `gd:${plat}:small_${sizeKb}kb_br${br}`);
-      continue;
-    }
-    if (sizeKb >= minKb) {
-      return { url: d.url, source: `gd:${plat}` };
-    }
-    const real = await verifyNot30sTrial(d.url, song.duration, {}, 44, false, trace);
-    if (real) return { url: real, source: `gd:${plat}` };
-  }
-  return null;
-}
-
-async function runGdPlatformSearch(base, hdrs, plat, kw, song, junkWords, reqMs, trace, strict) {
-  const sUrl = `${base}&types=search&source=${plat}&name=${encodeURIComponent(kw)}&count=8&pages=1`;
-  pushDebugTrace(trace, `gd:${plat}:route=${sUrl}`);
-  const sr = await fetchTimeout(sUrl, { headers: hdrs }, reqMs);
-  if (!sr.ok) throw new Error(`search_http_${sr.status}`);
-  const ct = (sr.headers.get("content-type") || "").toLowerCase();
-  if (ct && !ct.includes("json")) throw new Error("search_non_json");
-  const arr = await sr.json();
-  if (!Array.isArray(arr) || !arr.length) throw new Error("search_empty");
-
-  const minScore = plat === "bilibili" ? (strict ? 45 : 20) : (strict ? 80 : 45);
-  const biliNoise = ["翻唱", "教学", "吉他", "钢琴", "伴奏", "鬼畜", "reaction", "指弹", "弹唱", "二创", "清唱"];
-  const ranked = [];
-  for (const item of arr) {
-    if (plat === "bilibili") {
-      const rawT = decodeHtml(String(item.name || "")).toLowerCase();
-      if (biliNoise.some((nw) => rawT.includes(nw) && !String(song.title || "").toLowerCase().includes(nw))) continue;
-    }
-    const sc = scoreCandidate(item.name, item.artist, song.title, song.artist, Number(item.duration || 0), song.duration, junkWords, plat === "bilibili" ? false : strict, item.album || "");
-    ranked.push({ item, sc });
-  }
-  ranked.sort((a, b) => b.sc - a.sc);
-  pushDebugTrace(trace, `gd:${plat}:search_candidates_${arr.length}`);
-  for (const c of ranked.slice(0, 3)) {
-    pushDebugTrace(trace, `gd:${plat}:candidate:${debugMetaText(c.item.name)}/${debugMetaText(c.item.artist, 30)}/${Number(c.item.duration || 0)}s/score${c.sc}`);
-  }
-  const picked = ranked.filter((x) => x.sc >= minScore).slice(0, 2);
-  if (!picked.length) throw new Error("candidate_mismatch");
-
-  for (const { item } of picked) {
-    const hit = await fetchGdTrackUrl(base, hdrs, plat, item.id, song, reqMs, trace, ["320", "192"]);
-    if (hit) return hit;
-  }
-  throw new Error("url_empty_or_rejected");
-}
-
-async function raceGDStudio(song, ids, trace, gdBase = "https://music-api.gdstudio.xyz/api.php", junkWords = DEFAULT_JUNK_WORDS, reqMs = 8000, strictIdCheck = Promise.resolve(true), skipSet = new Set()) {
+async function raceGDStudio(song, ids, trace, gdBase = "https://music-api.gdstudio.xyz/api.php", junkWords = DEFAULT_JUNK_WORDS, reqMs = 6000, strictIdCheck = Promise.resolve(true)) {
   const cleanArtist = splitFirstArtist(song.artist || "");
   const kw = `${normalizeName(song.title)} ${cleanArtist}`.trim();
   const sep = gdBase.includes("?") ? "&" : "?";
   const base = gdBase.includes("use_xbridge3") ? gdBase : `${gdBase}${sep}use_xbridge3=true`;
   const hdrs = { "User-Agent": UA, Accept: "application/json", Referer: "https://music.gdstudio.xyz/", Origin: "https://music.gdstudio.xyz" };
   const strict = isStrictSong(song);
-  const stage1 = [];
-  let hitRateLimit = false;
-
-  if (!skipSet.has("gd:joox")) {
-    stage1.push(runGdPlatformSearch(base, hdrs, "joox", kw, song, junkWords, reqMs, trace, strict).catch((e) => {
-      const r = String(e?.message || "err").slice(0, 42);
-      if (r.includes("503") || r.includes("429")) hitRateLimit = true;
-      trace.push(`gd:joox:${r}`);
-      throw e;
-    }));
-  }
-
-  if (ids.netease && !skipSet.has("gd:netease-id")) {
-    stage1.push((async () => {
-      if (strict && !(await strictIdCheck)) throw new Error("netease_id_identity_mismatch");
-      const hit = await fetchGdTrackUrl(base, hdrs, "netease", ids.netease, song, reqMs, trace, ["320", "192"]);
-      if (!hit) throw new Error("netease_id_empty");
-      return { url: hit.url, source: "gd:netease-id" };
-    })().catch(async (e) => {
-      const r = String(e?.message || "err").slice(0, 42);
-      if (r.includes("503") || r.includes("429")) { hitRateLimit = true; trace.push(`gd:netease-id:${r}`); throw e; }
-      trace.push(`gd:netease-id:${r}`);
-      if (!skipSet.has("gd:netease")) {
-        return runGdPlatformSearch(base, hdrs, "netease", kw, song, junkWords, reqMs, trace, strict).catch((e2) => {
-          trace.push(`gd:netease:${String(e2?.message || "err").slice(0, 42)}`);
-          throw e2;
-        });
-      }
-      throw e;
-    }));
-  } else if (!skipSet.has("gd:netease")) {
-    stage1.push(runGdPlatformSearch(base, hdrs, "netease", kw, song, junkWords, reqMs, trace, strict).catch((e) => {
-      const r = String(e?.message || "err").slice(0, 42);
-      if (r.includes("503") || r.includes("429")) hitRateLimit = true;
-      trace.push(`gd:netease:${r}`);
-      throw e;
-    }));
-  }
-
-  if (stage1.length) {
-    try { return await Promise.any(stage1); } catch {}
-  }
-
-  if (!hitRateLimit && !skipSet.has("gd:bilibili")) {
+  const providers = strict ? ["netease", "joox"] : ["joox", "kugou", "netease"];
+  const tasks = providers.map(async (plat) => {
     try {
-      return await runGdPlatformSearch(base, hdrs, "bilibili", kw, song, junkWords, Math.min(reqMs, 6500), trace, strict);
-    } catch (e) {
-      trace.push(`gd:bilibili:${String(e?.message || "err").slice(0, 42)}`);
+      const sUrl = `${base}&types=search&source=${plat}&name=${encodeURIComponent(kw)}&count=6&pages=1`;
+      pushDebugTrace(trace, `gd:${plat}:route=${sUrl}`);
+      const sr = await fetchTimeout(sUrl, { headers: hdrs }, reqMs);
+      if (!sr.ok) throw new Error(`search_http_${sr.status}`);
+      const ct = (sr.headers.get("content-type") || "").toLowerCase();
+      if (ct && !ct.includes("json")) throw new Error("search_non_json");
+      const arr = await sr.json();
+      if (!Array.isArray(arr) || !arr.length) throw new Error("search_empty");
+      let best = null, bsc = -100;
+      const rankedMeta = [];
+      for (const item of arr) {
+        const sc = scoreCandidate(item.name, item.artist, song.title, song.artist, Number(item.duration || 0), song.duration, junkWords, strict, item.album || "");
+        rankedMeta.push({ item, sc });
+        if (sc > bsc) { bsc = sc; best = item; }
+      }
+      pushDebugTrace(trace, `gd:${plat}:search_candidates_${arr.length}`);
+      rankedMeta.sort((a, b) => b.sc - a.sc);
+      for (const c of rankedMeta.slice(0, 3)) pushDebugTrace(trace, `gd:${plat}:candidate:${debugMetaText(c.item.name)}/${debugMetaText(c.item.artist, 30)}/${Number(c.item.duration || 0)}s/score${c.sc}`);
+      if (!best || bsc < (strict ? 80 : 20)) throw new Error("candidate_mismatch");
+      const ur = await fetchTimeout(`${base}&types=url&source=${plat}&id=${encodeURIComponent(best.id)}&br=320`, { headers: hdrs }, reqMs);
+      if (!ur.ok) throw new Error(`url_http_${ur.status}`);
+      const uct = (ur.headers.get("content-type") || "").toLowerCase();
+      if (uct && !uct.includes("json")) throw new Error("url_non_json");
+      const d = await ur.json();
+      if (d?.size && song.duration >= 90 && Number(d.size) < Math.max(320, song.duration * 2.8)) throw new Error("suspicious_size");
+      const real = await verifyNot30sTrial(d?.url, song.duration, {}, 44, false, trace);
+      if (!real) throw new Error("audio_probe_rejected");
+      return { url: real, source: `gd:${plat}` };
+    } catch (error) {
+      const reason = String(error?.message || "error").replace(/[^a-zA-Z0-9_:-]/g, "_").slice(0, 42);
+      trace.push(`gd:${plat}:${reason}`);
+      throw error;
     }
+  });
+
+  if (ids.netease) {
+    tasks.push((async () => {
+      if (strict && !(await strictIdCheck)) throw new Error("netease_id_identity_mismatch");
+      const uUrl = `${base}&types=url&source=netease&id=${encodeURIComponent(ids.netease)}&br=320`;
+      pushDebugTrace(trace, `gd:netease-id:route=${uUrl}`);
+      const ur = await fetchTimeout(uUrl, { headers: hdrs }, reqMs);
+      if (!ur.ok) throw new Error(`netease_id_http_${ur.status}`);
+      const ct = (ur.headers.get("content-type") || "").toLowerCase();
+      if (ct && !ct.includes("json")) throw new Error("netease_id_non_json");
+      const d = await ur.json();
+      if (d?.size && song.duration >= 90 && Number(d.size) < Math.max(320, song.duration * 2.8)) throw new Error("netease_id_suspicious_size");
+      const real = await verifyNot30sTrial(d?.url, song.duration, {}, 44, false, trace);
+      if (!real) throw new Error("netease_id_audio_rejected");
+      return { url: real, source: "gd:netease-id" };
+    })().catch((error) => {
+      const reason = String(error?.message || "error").replace(/[^a-zA-Z0-9_:-]/g, "_").slice(0, 42);
+      trace.push(`gd:netease-id:${reason}`);
+      throw error;
+    }));
   }
-  trace.push("gd:fail");
-  throw new Error("gd_fail");
+  try { return await Promise.any(tasks); }
+  catch (error) { trace.push(`gd:fail[${summarizeAggregateError(error)}]`); throw new Error("gd_fail"); }
 }
 
 async function raceBakaKugou(song, trace, endpoint = "https://api.baka.plus/meting/", junkWords = DEFAULT_JUNK_WORDS, reqMs = 5000) {
@@ -1944,32 +1888,55 @@ async function resolvePlayUrl(song, quality, env, prefer = "", skip = "", forceT
   }
 }
 
-async function collectGDStudioAll(song, ids, trace, gdBase = "https://music-api.gdstudio.xyz/api.php", junkWords = DEFAULT_JUNK_WORDS, reqMs = 8000, strictIdCheck = Promise.resolve(true)) {
+async function collectGDStudioAll(song, ids, trace, gdBase = "https://music-api.gdstudio.xyz/api.php", junkWords = DEFAULT_JUNK_WORDS, reqMs = 7000, strictIdCheck = Promise.resolve(true)) {
   const cleanArtist = splitFirstArtist(song.artist || "");
   const kw = `${normalizeName(song.title)} ${cleanArtist}`.trim();
   const sep = gdBase.includes("?") ? "&" : "?";
   const base = gdBase.includes("use_xbridge3") ? gdBase : `${gdBase}${sep}use_xbridge3=true`;
   const hdrs = { "User-Agent": UA, Accept: "application/json", Referer: "https://music.gdstudio.xyz/", Origin: "https://music.gdstudio.xyz" };
   const strict = isStrictSong(song);
-  const tasks = ["joox", "netease"].map((plat) => raceWithDeadline((async () => {
+  const providers = ["joox", "kugou", "netease"];
+  const tasks = providers.map((plat) => raceWithDeadline((async () => {
     const t0 = Date.now();
     try {
-      const hit = await runGdPlatformSearch(base, hdrs, plat, kw, song, junkWords, reqMs, trace, strict);
-      return { ...hit, ms: Date.now() - t0 };
+      const sUrl = `${base}&types=search&source=${plat}&name=${encodeURIComponent(kw)}&count=6&pages=1`;
+      const sr = await fetchTimeout(sUrl, { headers: hdrs }, reqMs);
+      if (!sr.ok) throw new Error(`search_http_${sr.status}`);
+      const arr = await sr.json();
+      if (!Array.isArray(arr) || !arr.length) throw new Error("search_empty");
+      let best = null, bsc = -100;
+      for (const item of arr) {
+        const sc = scoreCandidate(item.name, item.artist, song.title, song.artist, Number(item.duration || 0), song.duration, junkWords, strict, item.album || "");
+        if (sc > bsc) { bsc = sc; best = item; }
+      }
+      if (!best || bsc < (strict ? 80 : 20)) throw new Error(`mismatch(${bsc})`);
+      const ur = await fetchTimeout(`${base}&types=url&source=${plat}&id=${encodeURIComponent(best.id)}&br=320`, { headers: hdrs }, reqMs);
+      if (!ur.ok) throw new Error(`url_http_${ur.status}`);
+      const d = await ur.json();
+      if (!isBasicAudioUrl(d?.url)) throw new Error("empty_url");
+      if (d?.size && song.duration >= 90 && Number(d.size) < Math.max(320, song.duration * 2.8)) throw new Error(`small_size(${d.size})`);
+      const real = d?.size ? d.url : await verifyNot30sTrial(d.url, song.duration, {}, 44, false, trace);
+      if (!real) throw new Error("trial_rejected");
+      return { url: real, source: `gd:${plat}`, ms: Date.now() - t0 };
     } catch (e) {
       pushDebugTrace(trace, `gd:${plat}:${String(e?.message || e).slice(0, 40)}`);
       return null;
     }
-  })(), reqMs).catch(() => null));
+  })(), reqMs).catch(() => { pushDebugTrace(trace, `gd:${plat}:deadline`); return null; }));
 
   if (ids.netease) {
     tasks.push(raceWithDeadline((async () => {
       const t0 = Date.now();
       try {
         if (strict && !(await strictIdCheck)) throw new Error("id_mismatch");
-        const hit = await fetchGdTrackUrl(base, hdrs, "netease", ids.netease, song, reqMs, trace, ["320", "192"]);
-        if (!hit) throw new Error("empty_or_trial");
-        return { url: hit.url, source: "gd:netease-id", ms: Date.now() - t0 };
+        const ur = await fetchTimeout(`${base}&types=url&source=netease&id=${encodeURIComponent(ids.netease)}&br=320`, { headers: hdrs }, reqMs);
+        if (!ur.ok) throw new Error(`http_${ur.status}`);
+        const d = await ur.json();
+        if (!isBasicAudioUrl(d?.url)) throw new Error("empty_url");
+        if (d?.size && song.duration >= 90 && Number(d.size) < Math.max(320, song.duration * 2.8)) throw new Error("small_size");
+        const real = d?.size ? d.url : await verifyNot30sTrial(d.url, song.duration, {}, 44, false, trace);
+        if (!real) throw new Error("trial_rejected");
+        return { url: real, source: "gd:netease-id", ms: Date.now() - t0 };
       } catch (e) {
         pushDebugTrace(trace, `gd:netease-id:${String(e?.message || e).slice(0, 40)}`);
         return null;
