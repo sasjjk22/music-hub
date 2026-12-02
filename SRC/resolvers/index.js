@@ -4,6 +4,7 @@ import {
   validateNeteaseSongId, isStrictSong, artistIdentityMatches,
   debugAudioSummary, getSongDifficulty, curatedTrackSourceIds,
 } from "../utils.js";
+import { normalizeQuality } from "../quality.js";
 import { raceKuwoAll } from "./kuwo.js";
 import { raceGDStudio, collectGDStudioAll } from "./gdstudio.js";
 import { MIGU_DEFAULT_BASE, fetchMiguDetail, miguRateFormatOptions, raceMigu } from "./migu.js";
@@ -12,6 +13,7 @@ import { fallbackBilibiliAudio } from "./bili.js";
 import { raceBakaKugou, raceMeting } from "./meting_kg.js";
 
 export async function resolvePlayUrl(song, quality, env, prefer = "", skip = "", forceTier = 0, debugMode = false) {
+  const qLevel = normalizeQuality(quality);
   const ids = JSON.parse(song.source_ids_json || "{}");
   if (!ids.netease && String(song.ext_source || "").toLowerCase() === "netease" && /^\d+$/.test(String(song.ext_id || ""))) {
     ids.netease = String(song.ext_id);
@@ -33,7 +35,7 @@ export async function resolvePlayUrl(song, quality, env, prefer = "", skip = "",
   if (ids.r2 && env.R2 && env.R2_PUBLIC_URL) {
     const r2Url = `${env.R2_PUBLIC_URL.replace(/\/$/, "")}/${ids.r2}`;
     if (debugMode) debugSources.push({ source: "r2", status: "hit", ms: 0, route: r2Url, detail: "R2 静态直链" });
-    return { url: r2Url, source: "r2", tier: 1, trace, outcomes, ...(debugMode ? { debugSources } : {}) };
+    return { url: r2Url, source: "r2", tier: 1, quality: qLevel, trace, outcomes, ...(debugMode ? { debugSources } : {}) };
   }
   if (ids.msr && isEnabled("msr")) {
     const msrBase = (srcMap.get("msr")?.endpoint || "https://monster-siren.hypergryph.com/api").replace(/\/$/, "");
@@ -43,7 +45,7 @@ export async function resolvePlayUrl(song, quality, env, prefer = "", skip = "",
       if (u) {
         outcomes.push({ source: "msr", status: "hit", ms: Date.now() - t0 });
         if (debugMode) debugSources.push({ source: "msr", status: "hit", ms: Date.now() - t0, route: msrRoute, detail: "塞壬官方直连" });
-        return { url: u, source: "msr", tier: 1, trace, outcomes, ...(debugMode ? { debugSources } : {}) };
+        return { url: u, source: "msr", tier: 1, quality: "lossless", trace, outcomes, ...(debugMode ? { debugSources } : {}) };
       }
     } catch (e) {
       trace.push("msr:err");
@@ -59,7 +61,7 @@ export async function resolvePlayUrl(song, quality, env, prefer = "", skip = "",
   const totalMs = Math.max(3000, Math.min(25000, Number(cfg.resolveTimeoutMs || 12000)));
   const reqMs = Math.max(2400, Math.min(totalMs - 600, Math.round(totalMs * 0.72)));
   const strictIdCheck = strictIdentity && ids.netease ? validateNeteaseSongId(song, ids.netease) : Promise.resolve(true);
-  trace.push(`T${tier}`, `L${totalMs}`);
+  trace.push(`T${tier}`, `Q:${qLevel}`, `L${totalMs}`);
 
   const trackSource = (name, runFn) => {
     const t0 = Date.now(), sTrace = [];
@@ -87,19 +89,19 @@ export async function resolvePlayUrl(song, quality, env, prefer = "", skip = "",
 
   if (prefer === "migu") {
     if (!isEnabled("migu")) return { error: "咪咕音源已在后台停用", tier, trace, outcomes, ...(debugMode ? { debugSources } : {}) };
-    addPool("migu", 15, (st) => raceMigu(song, ids, st, srcMap.get("migu")?.endpoint || MIGU_DEFAULT_BASE, reqMs, cfg.junkWords));
+    addPool("migu", 15, (st) => raceMigu(song, ids, st, srcMap.get("migu")?.endpoint || MIGU_DEFAULT_BASE, reqMs, cfg.junkWords, qLevel));
   } else if (prefer === "kuwo") {
     if (!isEnabled("kuwo")) return { error: "酷我音源已在后台停用", tier, trace, outcomes, ...(debugMode ? { debugSources } : {}) };
-    addPool("kuwo", 8, (st) => raceKuwoAll(song, ids, st, cfg.junkWords, tier, reqMs));
+    addPool("kuwo", 8, (st) => raceKuwoAll(song, ids, st, cfg.junkWords, tier, reqMs, qLevel));
   } else {
-    addPool("kuwo", 8, (st) => raceKuwoAll(song, ids, st, cfg.junkWords, tier, reqMs));
-    addPool("gdstudio", 10, (st) => raceGDStudio(song, ids, st, srcMap.get("gdstudio")?.endpoint || "https://music-api.gdstudio.xyz/api.php", cfg.junkWords, reqMs, strictIdCheck));
-    addPool("vkeys", 12, (st) => raceVKeys(song, ids, st, srcMap.get("vkeys")?.endpoint || "https://api.vkeys.cn/v2/music", cfg.junkWords, tier, strictIdCheck, reqMs));
+    addPool("kuwo", 8, (st) => raceKuwoAll(song, ids, st, cfg.junkWords, tier, reqMs, qLevel));
+    addPool("gdstudio", 10, (st) => raceGDStudio(song, ids, st, srcMap.get("gdstudio")?.endpoint || "https://music-api.gdstudio.xyz/api.php", cfg.junkWords, reqMs, strictIdCheck, qLevel));
+    addPool("vkeys", 12, (st) => raceVKeys(song, ids, st, srcMap.get("vkeys")?.endpoint || "https://api.vkeys.cn/v2/music", cfg.junkWords, tier, strictIdCheck, reqMs, qLevel));
     if (ids.netease) addPool("meting", 14, (st) => raceMeting(srcMap.get("meting")?.endpoint || "https://api.injahow.cn/meting/", "meting_injahow", ids.netease, song.duration, st, reqMs));
-    addPool("migu", 25, (st) => raceMigu(song, ids, st, srcMap.get("migu")?.endpoint || MIGU_DEFAULT_BASE, reqMs, cfg.junkWords));
-    addPool("kugou", 30, (st) => raceBakaKugou(song, st, srcMap.get("kugou")?.endpoint || "https://api.baka.plus/meting/", cfg.junkWords, reqMs));
+    addPool("migu", 25, (st) => raceMigu(song, ids, st, srcMap.get("migu")?.endpoint || MIGU_DEFAULT_BASE, reqMs, cfg.junkWords, qLevel));
+    addPool("kugou", 30, (st) => raceBakaKugou(song, st, srcMap.get("kugou")?.endpoint || "https://api.baka.plus/meting/", cfg.junkWords, reqMs, qLevel));
     addPool("bili", 60, async (st) => {
-      const r = await fallbackBilibiliAudio(song, ids, st, srcMap.get("bili")?.endpoint || "https://api.bilibili.com", cfg.junkWords, reqMs);
+      const r = await fallbackBilibiliAudio(song, ids, st, srcMap.get("bili")?.endpoint || "https://api.bilibili.com", cfg.junkWords, reqMs, qLevel);
       if (!r) throw new Error(st.join(",") || "bili_empty");
       return r;
     });
@@ -128,6 +130,7 @@ export async function resolvePlayUrl(song, quality, env, prefer = "", skip = "",
 }
 
 export async function resolveAllPlayUrls(song, quality, env, debugMode = false, skip = "") {
+  const qLevel = normalizeQuality(quality);
   const ids = JSON.parse(song.source_ids_json || "{}");
   if (!ids.netease && String(song.ext_source || "").toLowerCase() === "netease" && /^\d+$/.test(String(song.ext_id || ""))) ids.netease = String(song.ext_id);
   if (!ids.migu && String(song.ext_source || "").toLowerCase() === "migu" && /^\d+$/.test(String(song.ext_id || ""))) ids.migu = String(song.ext_id);
@@ -181,11 +184,11 @@ export async function resolveAllPlayUrls(song, quality, env, debugMode = false, 
       return { url: u, source: "msr" };
     }));
   }
-  jobs.push(runSingle("kuwo", isEnabled("kuwo"), (st) => raceKuwoAll(song, ids, st, cfg.junkWords, Math.min(tier, 3), reqMs)));
+  jobs.push(runSingle("kuwo", isEnabled("kuwo"), (st) => raceKuwoAll(song, ids, st, cfg.junkWords, Math.min(tier, 3), reqMs, qLevel)));
   jobs.push((async () => {
     const t0 = Date.now(), st = [];
     if (!isEnabled("gdstudio")) { if (debugMode) debugSources.push({ source: "gdstudio", status: "disabled", ms: 0 }); return; }
-    const list = await raceWithDeadline(collectGDStudioAll(song, ids, st, srcMap.get("gdstudio")?.endpoint || "https://music-api.gdstudio.xyz/api.php", cfg.junkWords, reqMs, strictIdCheck), totalMs).catch(() => []);
+    const list = await raceWithDeadline(collectGDStudioAll(song, ids, st, srcMap.get("gdstudio")?.endpoint || "https://music-api.gdstudio.xyz/api.php", cfg.junkWords, reqMs, strictIdCheck, qLevel), totalMs).catch(() => []);
     const ms = Date.now() - t0;
     list.forEach(pushHit);
     outcomes.push({ source: "gdstudio", status: list.length ? "hit" : "failed", ms });
@@ -194,16 +197,16 @@ export async function resolveAllPlayUrls(song, quality, env, debugMode = false, 
   jobs.push((async () => {
     const t0 = Date.now(), st = [];
     if (!isEnabled("vkeys")) { if (debugMode) debugSources.push({ source: "vkeys", status: "disabled", ms: 0 }); return; }
-    const list = await raceWithDeadline(collectVKeysAll(song, ids, st, srcMap.get("vkeys")?.endpoint || "https://api.vkeys.cn/v2/music", cfg.junkWords, reqMs, strictIdCheck), totalMs).catch(() => []);
+    const list = await raceWithDeadline(collectVKeysAll(song, ids, st, srcMap.get("vkeys")?.endpoint || "https://api.vkeys.cn/v2/music", cfg.junkWords, reqMs, strictIdCheck, qLevel), totalMs).catch(() => []);
     const ms = Date.now() - t0;
     list.forEach(pushHit);
     outcomes.push({ source: "vkeys", status: list.length ? "hit" : "failed", ms });
     if (debugMode) debugSources.push({ source: "vkeys", status: list.length ? "hit" : "failed", ms, detail: list.map((x) => x.source).join(","), trace: st });
   })());
-  jobs.push(runSingle("kugou", isEnabled("kugou"), (st) => raceBakaKugou(song, st, srcMap.get("kugou")?.endpoint || "https://api.baka.plus/meting/", cfg.junkWords, reqMs)));
-  jobs.push(runSingle("migu", isEnabled("migu"), (st) => raceMigu(song, ids, st, srcMap.get("migu")?.endpoint || MIGU_DEFAULT_BASE, reqMs, cfg.junkWords)));
+  jobs.push(runSingle("kugou", isEnabled("kugou"), (st) => raceBakaKugou(song, st, srcMap.get("kugou")?.endpoint || "https://api.baka.plus/meting/", cfg.junkWords, reqMs, qLevel)));
+  jobs.push(runSingle("migu", isEnabled("migu"), (st) => raceMigu(song, ids, st, srcMap.get("migu")?.endpoint || MIGU_DEFAULT_BASE, reqMs, cfg.junkWords, qLevel)));
   if (ids.netease) jobs.push(runSingle("meting", isEnabled("meting"), (st) => raceMeting(srcMap.get("meting")?.endpoint || "https://api.injahow.cn/meting/", "meting_injahow", ids.netease, song.duration, st, reqMs)));
-  jobs.push(runSingle("bili", isEnabled("bili"), (st) => fallbackBilibiliAudio(song, ids, st, srcMap.get("bili")?.endpoint || "https://api.bilibili.com", cfg.junkWords, reqMs)));
+  jobs.push(runSingle("bili", isEnabled("bili"), (st) => fallbackBilibiliAudio(song, ids, st, srcMap.get("bili")?.endpoint || "https://api.bilibili.com", cfg.junkWords, reqMs, qLevel)));
 
   await Promise.allSettled(jobs);
   return { sources: hits, tier, outcomes, debugSources };
@@ -249,6 +252,7 @@ export async function runSongResolveDebug(body, env) {
   const requestedTitle = String(body?.title || "").trim().slice(0, 120);
   const requestedArtist = String(body?.artist || "").trim().slice(0, 120);
   const requestedDuration = Math.max(0, Math.min(3600, Number(body?.duration || 0)));
+  const qLevel = normalizeQuality(body?.quality || "high");
   const output = { ok: false, note: "仅抓取公开元数据并测试平台正常授权返回的播放地址；不写入 D1、不缓存、不输出带签名的完整播放 URL。", share: null, metadata: null, song: null, sourceResults: [] };
   let share = null;
   if (shareUrl) {
@@ -287,11 +291,11 @@ export async function runSongResolveDebug(body, env) {
   const tier = getSongDifficulty(song, ids), strictIdAllowed = identity ? Boolean(identity.ok) : true, reqMs = 6500;
   const neteaseIdCheck = Promise.resolve(strictIdAllowed);
   const jobs = [
-    ["kuwo", enabled("kuwo"), (trace) => raceKuwoAll(song, ids, trace, cfg.junkWords, tier, reqMs)],
-    ["gdstudio", enabled("gdstudio"), (trace) => raceGDStudio(song, ids, trace, srcMap.get("gdstudio")?.endpoint || "https://music-api.gdstudio.xyz/api.php", cfg.junkWords, reqMs, neteaseIdCheck)],
-    ["vkeys", enabled("vkeys"), (trace) => raceVKeys(song, ids, trace, srcMap.get("vkeys")?.endpoint || "https://api.vkeys.cn/v2/music", cfg.junkWords, tier, neteaseIdCheck, reqMs)],
-    ["kugou", enabled("kugou"), (trace) => raceBakaKugou(song, trace, srcMap.get("kugou")?.endpoint || "https://api.baka.plus/meting/", cfg.junkWords, reqMs)],
-    ["migu", enabled("migu"), (trace) => raceMigu(song, ids, trace, srcMap.get("migu")?.endpoint || MIGU_DEFAULT_BASE, 5500, cfg.junkWords)],
+    ["kuwo", enabled("kuwo"), (trace) => raceKuwoAll(song, ids, trace, cfg.junkWords, tier, reqMs, qLevel)],
+    ["gdstudio", enabled("gdstudio"), (trace) => raceGDStudio(song, ids, trace, srcMap.get("gdstudio")?.endpoint || "https://music-api.gdstudio.xyz/api.php", cfg.junkWords, reqMs, neteaseIdCheck, qLevel)],
+    ["vkeys", enabled("vkeys"), (trace) => raceVKeys(song, ids, trace, srcMap.get("vkeys")?.endpoint || "https://api.vkeys.cn/v2/music", cfg.junkWords, tier, neteaseIdCheck, reqMs, qLevel)],
+    ["kugou", enabled("kugou"), (trace) => raceBakaKugou(song, trace, srcMap.get("kugou")?.endpoint || "https://api.baka.plus/meting/", cfg.junkWords, reqMs, qLevel)],
+    ["migu", enabled("migu"), (trace) => raceMigu(song, ids, trace, srcMap.get("migu")?.endpoint || MIGU_DEFAULT_BASE, 5500, cfg.junkWords, qLevel)],
     ["meting", Boolean(neteaseId) && enabled("meting"), (trace) => raceMeting(srcMap.get("meting")?.endpoint || "https://api.injahow.cn/meting/", "meting", neteaseId, duration, trace, 5500)],
   ];
   const sourceResults = await Promise.all(jobs.map(async ([name, isOn, run]) => {
