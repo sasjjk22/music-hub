@@ -4,6 +4,7 @@ import {
   decodeHtml, verifyNot30sTrial, isStrictSong, debugMetaText,
   pushDebugTrace, scoreCandidate,
 } from "../utils.js";
+import { getQualityRule } from "../quality.js";
 
 export async function searchKuwoRids(kw, song, junkWords = DEFAULT_JUNK_WORDS, reqMs = 4500, maxRids = 2, trace = null) {
   const searchUrl = `http://search.kuwo.cn/r.s?all=${encodeURIComponent(kw)}&ft=music&itemset=web_2013&client=kt&pn=0&rn=10&rformat=json&encoding=utf8`;
@@ -31,15 +32,16 @@ export async function searchKuwoRids(kw, song, junkWords = DEFAULT_JUNK_WORDS, r
   return list.filter((x) => x.sc >= (isStrictSong(song) ? 80 : 10)).slice(0, maxRids).map((x) => x.rid);
 }
 
-export async function fetchKuwoByRid(rid, song, reqMs = 4500, tryWapi = false, trace = null) {
-  const eps = [
-    `https://mobi.kuwo.cn/mobi.s?f=web&user=0&source=kwplayer_ar_8.5.5.0_apk_keluze.apk&type=convert_url_with_sign&rid=${rid}&br=320kmp3`,
-    `https://mobi.kuwo.cn/mobi.s?f=web&type=convert_url_with_sign&source=kwplayer_ar_4.4.2.7_B_nuoweida_vh.apk&rid=${rid}&format=mp3&br=192kmp3`,
-  ];
+export async function fetchKuwoByRid(rid, song, reqMs = 4500, tryWapi = false, trace = null, quality = "high") {
+  const qRule = getQualityRule(quality);
+  const eps = qRule.kuwoBrs.map((br) => ({
+    br,
+    ep: `https://mobi.kuwo.cn/mobi.s?f=web&user=0&source=kwplayer_ar_8.5.5.0_apk_keluze.apk&type=convert_url_with_sign&rid=${rid}&br=${br}`,
+  }));
   if (tryWapi) {
-    eps.push(`https://wapi.kuwo.cn/api/v1/www/music/playUrl?mid=${rid}&type=music`);
+    eps.push({ br: "wapi", ep: `https://wapi.kuwo.cn/api/v1/www/music/playUrl?mid=${rid}&type=music` });
   }
-  return Promise.any(eps.map(async (ep) => {
+  return Promise.any(eps.map(async ({ br, ep }) => {
     const r = await fetchTimeout(ep, { headers: { "User-Agent": UA, Referer: "https://www.kuwo.cn/" } }, reqMs);
     if (!r.ok) { pushDebugTrace(trace, `kw:mobi_http_${r.status}`); throw new Error(`kw_http_${r.status}`); }
     const txt = await r.text();
@@ -49,13 +51,13 @@ export async function fetchKuwoByRid(rid, song, reqMs = 4500, tryWapi = false, t
     if (ekey) { pushDebugTrace(trace, `kw:rid_${rid}_ekey_encrypted`); throw new Error("kw_ekey"); }
     if (!isBasicAudioUrl(u)) { pushDebugTrace(trace, `kw:rid_${rid}_empty_url`); throw new Error("kw_empty"); }
     if (dur > 0 && song.duration >= 90 && dur <= 65) { pushDebugTrace(trace, `kw:rid_${rid}_trial_${dur}s`); throw new Error("kw_trial"); }
-    const real = dur > 0 ? u : await verifyNot30sTrial(u, song.duration, { Referer: "https://www.kuwo.cn/" }, 44, false, trace);
+    const real = dur > 0 ? u : await verifyNot30sTrial(u, song.duration, { Referer: "https://www.kuwo.cn/" }, qRule.minBitrateKbps, false, trace);
     if (!real) { pushDebugTrace(trace, `kw:rid_${rid}_probe_rejected`); throw new Error("kw_invalid"); }
-    return { url: real, source: "kuwo", kuwoId: rid };
+    return { url: real, source: "kuwo", kuwoId: rid, quality: br };
   }));
 }
 
-export async function raceKuwoAll(song, ids, trace, junkWords = DEFAULT_JUNK_WORDS, tier = 3, reqMsOverride = 0) {
+export async function raceKuwoAll(song, ids, trace, junkWords = DEFAULT_JUNK_WORDS, tier = 3, reqMsOverride = 0, quality = "high") {
   const cfg = TIER_CFG[tier] || TIER_CFG[3];
   const reqMs = Math.max(cfg.reqMs, reqMsOverride || 0);
   const cleanArtist = splitFirstArtist(song.artist || "");
@@ -68,7 +70,7 @@ export async function raceKuwoAll(song, ids, trace, junkWords = DEFAULT_JUNK_WOR
   }
   if (!rids.length) { trace.push("kw:no_rid"); throw new Error("no_rid"); }
   for (const rid of rids) {
-    try { return await fetchKuwoByRid(rid, song, reqMs, tier >= 3, trace); } catch {}
+    try { return await fetchKuwoByRid(rid, song, reqMs, tier >= 3, trace, quality); } catch {}
   }
   trace.push("kw:fail");
   throw new Error("kw_fail");
