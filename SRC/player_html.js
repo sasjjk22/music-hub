@@ -1447,44 +1447,64 @@ function parseIvLocal(str) {
 }
 
 function fetchDirectGD(s, plat, label, seq) {
+  var badList = getBadSongSources(s);
+  if (badList.indexOf("gdstudio") >= 0 || badList.indexOf("gd:" + plat) >= 0) return;
   var cleanArtist = (s.artist || "").split(/[/,、]|\\s+&\\s+/)[0].trim();
   var kw = (normStrLocal(s.title) + " " + cleanArtist).trim();
   var base = "https://music-api.gdstudio.xyz/api.php?use_xbridge3=true&types=";
-  var reqTimeout = 12000;
-  var t0 = Date.now(), searchUrl = base + "search&source=" + plat + "&name=" + encodeURIComponent(kw) + "&count=6&pages=1";
+  var reqTimeout = 15000;
+  var t0 = Date.now(), searchUrl = base + "search&source=" + plat + "&name=" + encodeURIComponent(kw) + "&count=8&pages=1";
   function directFetch(url) {
     var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     var timer = controller ? setTimeout(function(){ controller.abort(); }, reqTimeout) : null;
     return fetch(url, controller ? { signal: controller.signal } : {}).finally(function(){ if (timer) clearTimeout(timer); });
   }
+  var localIds = {};
+  try { localIds = JSON.parse((s && s.source_ids_json) || "{}"); } catch {}
+  var neId = (s.ext_source === "netease" && s.ext_id) ? s.ext_id : (localIds.netease || "");
   var strictIdentity = isStrictSongLocal(s);
-  var p = (!strictIdentity && plat === "netease" && s.ext_source === "netease" && s.ext_id)
-    ? Promise.resolve(s.ext_id)
+  var minKb = s.duration >= 90 ? Math.max(320, Math.round(s.duration * 4.5)) : 320;
+
+  var p = (!strictIdentity && plat === "netease" && neId && badList.indexOf("gd:netease-id") < 0)
+    ? Promise.resolve([String(neId)])
     : directFetch(searchUrl)
         .then(function(r) { if (!r.ok) throw new Error("搜索 HTTP " + r.status); if (!(r.headers.get("content-type") || "").toLowerCase().includes("json")) throw new Error("搜索非JSON响应"); return r.json(); })
         .then(function(arr) {
           if (!Array.isArray(arr) || !arr.length) throw new Error("搜索无结果");
-          var best = null, bsc = -100;
+          var ranked = [];
           for (var i = 0; i < arr.length; i++) {
             var sc = scoreMatchLocal(arr[i].name, arr[i].artist, s.title, s.artist, Number(arr[i].duration || 0), s.duration, arr[i].album || "", strictIdentity);
-            if (sc > bsc) { bsc = sc; best = arr[i]; }
+            ranked.push({ item: arr[i], sc: sc });
           }
-          if (!best || bsc < (strictIdentity ? 80 : 20) || !best.id) throw new Error("候选评分淘汰(最高=" + bsc + ")");
-          return String(best.id);
+          ranked.sort(function(a, b) { return b.sc - a.sc; });
+          var picked = ranked.filter(function(x) { return x.sc >= (strictIdentity ? 80 : 45) && x.item && x.item.id; }).slice(0, 2).map(function(x) { return String(x.item.id); });
+          if (!picked.length) throw new Error("候选评分淘汰(最高=" + (ranked[0] ? ranked[0].sc : -100) + ")");
+          return picked;
         });
 
-  p.then(function(pid) {
-    if (!pid || seq !== playSeq) return;
-    var uUrl = base + "url&source=" + plat + "&id=" + encodeURIComponent(pid) + "&br=320";
-    return directFetch(uUrl)
-      .then(function(r) { if (!r.ok) throw new Error("取链 HTTP " + r.status); if (!(r.headers.get("content-type") || "").toLowerCase().includes("json")) throw new Error("取链非JSON响应"); return r.json(); })
-      .then(function(d) {
+  p.then(async function(pids) {
+    if (!pids || !pids.length || seq !== playSeq) return;
+    var brs = ["320", "192"];
+    for (var i = 0; i < pids.length; i++) {
+      for (var b = 0; b < brs.length; b++) {
         if (seq !== playSeq) return;
-        if (!d || !d.url || d.url.indexOf("panspace.kuwo.cn") >= 0 || d.url.indexOf("/404") >= 0) throw new Error("无效播放 URL");
-        if (d.size && s.duration >= 90 && Number(d.size) < Math.max(320, s.duration * 2.8)) throw new Error("体积过小(" + d.size + "KB)");
-        if (isDebugActive()) dbgLogPlay("ok", "直连:" + label, "命中 " + (d.br || "?") + "k (" + (Date.now() - t0) + "ms)", uUrl + "\\n-> " + d.url);
-        addCandidate(seq, { label: label + (d.br ? "(" + d.br + "k)" : ""), url: d.url, rawSrc: plat, isTrial: false });
-      });
+        var uUrl = base + "url&source=" + plat + "&id=" + encodeURIComponent(pids[i]) + "&br=" + brs[b];
+        try {
+          var r = await directFetch(uUrl);
+          if (!r.ok) { if (r.status === 503 || r.status === 429) throw new Error("取链 HTTP " + r.status); continue; }
+          if (!(r.headers.get("content-type") || "").toLowerCase().includes("json")) continue;
+          var d = await r.json();
+          if (!d || !d.url || d.url.indexOf("panspace.kuwo.cn") >= 0 || d.url.indexOf("/404") >= 0) continue;
+          if (d.size && s.duration >= 90 && Number(d.size) < minKb) continue;
+          if (isDebugActive()) dbgLogPlay("ok", "直连:" + label, "命中 " + (d.br || brs[b]) + "k (" + (Date.now() - t0) + "ms)", uUrl + "\\n-> " + d.url);
+          addCandidate(seq, { label: label + "(" + (d.br || brs[b]) + "k)", url: d.url, rawSrc: plat, isTrial: false });
+          return;
+        } catch (err) {
+          if (String(err && err.message || "").indexOf("HTTP 503") >= 0 || String(err && err.message || "").indexOf("HTTP 429") >= 0) throw err;
+        }
+      }
+    }
+    throw new Error("无效播放 URL");
   }).catch(function(err) {
     if (seq === playSeq && isDebugActive()) {
       var msg = (err && err.name === "AbortError") ? ("超时(" + reqTimeout + "ms)") : ((err && err.message) || String(err));
