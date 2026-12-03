@@ -4184,7 +4184,7 @@ send(EVENT_NAMES.inited, {
         const srcMap = new Map((cfg.sources || []).map((s) => [s.id, Number(s.enabled) === 1]));
         const isOn = (id) => (srcMap.has(id) ? srcMap.get(id) : true);
         const plugins = [
-          { name: "MusicHub·自建云端", url: `${origin}/s/${tkSeg}/music-hub.js`, version: "3.5.5" },
+          { name: "MusicHub·自建云端", url: `${origin}/s/${tkSeg}/music-hub.js`, version: "3.5.3" },
         
           
           ];
