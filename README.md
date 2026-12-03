@@ -1,58 +1,61 @@
-
 # 🎵 Music Hub
 
-基于 **Cloudflare Workers + D1 + GitHub Actions** 构建的极速全网聚合音乐服务。提供独立 **Web/PWA 双主题播放器**、**后台控制中心**，以及完全兼容 **MusicFree** 的云端订阅源。
+基于 **Cloudflare Workers + D1（可选 R2）+ GitHub Actions** 构建的全网聚合音乐服务与多端生态网关。集成 **Web / PWA 双主题播放器**、**后台控制中心**、**MusicFree 动态插件订阅源** 以及 **洛雪音乐（LX Music）自定义源**。
+
+---
 
 ## ✨ 核心特性
 
-- **多源并发竞速与防试听校验**：服务端并发探测酷我、GDStudio、VKeys、Meting、塞壬唱片官方源；自动校验字节体积，智能拦截 30 秒试听片段与垃圾翻唱/伴奏版本。
-- **Web / PWA 单页播放器**：
-  - 🌙 / ☀️ 深浅双主题一键切换。
-  - 自建歌单管理，支持导入网易云 / QQ音乐 / 纯文本清单，并支持生成云端分享链接与跨软件导出。
-  - 75+ 热门与经典歌手广场，支持全网任意歌手实时检索与正版专辑墙浏览。
-  - 实时可用音源切换、双语同步歌词、睡眠定时、桌面快捷键与手机 PWA 适配。
-- **MusicFree 订阅源支持**：
-  - 下发 `/musicfree.json`，完整支持**单曲 / 专辑 / 歌手 / 歌单搜索**、**推荐歌单**、**榜单**以及**外部歌单与分享链接导入**。
-- **后台控制中心 (`/admin`)**：曲库检索与编辑、一键批量补全歌词、歌单导入、动态音源池热插拔与测活、订阅链接与二维码生成。
+### 1. 智能多源解析与音频防伪引擎
+- **两波动态分流竞速**：结合后台配置优先级与实时记录的音源 EMA 健康分、平均耗时，第 1 波（0ms）并发前 4 名主力源，第 2 波（+950ms）唤醒兜底源，支持配置全局解析超时（3s–25s）。
+- **全网多源覆盖**：内置 **塞壬唱片官方直连**、**酷我移动端/网页端**、**GDStudio（JOOX / 酷狗 / 网易）**、**VKeys & 落月（QQ / 网易）**、**咪咕官方（支持加密听歌接口解密）**、**酷狗 / Baka Meting**、**Injahow Meting**、**B站 WBI 音频流兜底**，并支持挂载 **Cloudflare R2** 存放绝版无损曲目。
+- **防试听与版本清洗**：内置繁简转换、曲目难度分级（Lv1–Lv5）、垃圾版本/翻唱/伴奏/纯音乐/升降调过滤，并通过 `Range: bytes=0-0` 探测真实文件大小，自动拦截 30 秒试听片段与加密 `ekey` 链接。
+- **安全流媒体代理（`/api/stream`）**：具备防 SSRF 校验、MIME 校验、HMAC 签名 `stoken` 鉴权、来源 `Referer` 自动注入、断点续传（`Range`）与附件下载支持。
+
+### 2. Web / PWA 单页极速播放器（`/player`）
+- **端云混合秒播**：优先在浏览器端直连多源竞速，若遇到 `http://` 混合内容、CORS 或试听短版则自动切换代理或云端兜底；播放页支持实时查看并手动切换所有可用音源，或点击「`+ 探测更多源`」拉取全部候选源。
+- **随心电台 & 私人漫游 FM**：内置 8 大电台（私人漫游 FM、深夜纯音乐、Lo-Fi 专注、雨夜治愈、时光怀旧、港乐深夜档、二次元游戏原声、公路电音），支持根据红心喜欢与历史记录相似推荐、无限自动续播及「不喜欢」跳过。
+- **海量曲库发现与全文检索**：内置 D1 FTS5（Trigram）全文索引 + 全网实时融合搜索；提供 75+ 热门/经典预设歌手、全网在线搜歌手（支持歌曲/专辑分页）与精选专辑墙。
+- **自建歌单、跨平台导入与云端分享**：
+  - 支持本地红心收藏、播放队列管理与自建歌单。
+  - 支持导入 **网易云、QQ音乐、汽水音乐（抖音）、酷狗、酷我** 公开歌单（最高 1000 首）、纯文本清单及站内分享链接。
+  - 支持一键生成云端分享链接（可直接发给好友或贴入 MusicFree 导入）及文本/JSON 清单导出。
+- **双语歌词与原生体验**：多源并发抓取 LRC 同步歌词与翻译（缓存至 D1 并自动 30 天过期清理）；支持深浅双主题（🌙/☀️）、桌面端记忆目录直接下载（File System Access API）、睡眠定时、`MediaSession` 锁屏控制及快捷键（`Space`、`←/→`、`M`、`Alt+D`）。
+- **用户报错闭环**：支持歌曲/歌词二次确认报错。歌词报错将拉黑当前出错词源及指纹并立即重抓其他版本；歌曲报错达到阈值后自动停抓屏蔽。
+
+### 3. 后台控制中心（`/admin`）
+- **曲库与音源池管理**：实时查看曲库统计与歌词覆盖率；支持音源热插拔、单源测活、**随机抽样批量压测全源命中率**、**按健康分一键重排优先级**、自定义过滤词及超时策略。
+- **歌曲抓取实验室**：粘贴网易云或咪咕分享链接即可脱敏诊断元数据校验、候选打分、授权流与预检明细，不污染线上数据库与缓存。
+- **歌词补全与歌单导入**：一键批量补全全库缺失歌词（10 首/批）、在线抓词/双语编辑，以及将网易云公开歌单直接导入 D1 并展示在首页榜单。
+- **报错治理防刷**：支持设置独立投票生效阈值（IP 限流 + 一人一票哈希去重），可对报错记录执行生效、恢复或「白名单保护」。
+- **订阅中心与二维码**：一键生成播放器、MusicFree 订阅源、单插件与洛雪源的链接及二维码，支持切换订阅融合模式并打包下载本地 `.js`/`.json` 文件。
+
+### 4. 多端客户端兼容（MusicFree / 音悦 / LX Music）
+- **MusicFree / 音悦动态订阅（`/musicfree.json`）**：支持在后台切换 **纯净自建版（4 插件） / 强力融合版 / 全量涡轮版**，完整适配单曲/专辑/歌手/歌单搜索、推荐歌单、榜单与 1000 首跨平台歌单导入：
+  - `MusicHub·自建云端`（`/music-hub.js`）：手机本地三路并发 + 原版打分 + 云端兜底。
+  - `MusicHub·酷我直连`（`/kuwo.js`）：客户端本地直连酷我。
+  - `MusicHub·B站直连`（`/bili.js`）：客户端本地 WBI 签名直连 B 站音频流。
+  - `MusicHub·塞壬直连`（`/msr.js`）：塞壬唱片官方无损库直连。
+- **洛雪音乐自定义源（`/lx-source.js`）**：支持网易云（`wy`）、QQ音乐（`tx`）、酷我（`kw`）解析，支持 `128k` / `320k` / `flac` 音质参数。
+
+---
 
 ## 📂 目录结构
 
 ```text
-music-hub/
+sasjjk22-music-hub/
 ├── SRC/
-│   ├── worker.js        # Cloudflare Worker 主网关与 MusicFree 动态插件端点
-│   ├── player_html.js   # Web / PWA 播放器前端
-│   └── admin_html.js    # 管理后台前端
-├── plugins/             # 可选纯静态 MusicFree 插件脚本（由 plugins.json 索引）
-├── schema.sql           # D1 数据库表结构与 FTS5 全文索引
-├── sync.py              # GitHub Actions 定时同步榜单与歌词脚本
-├── wrangler.toml        # Cloudflare Worker 部署配置
-└── .github/workflows/   # 自动部署与每日同步工作流
-```
-
-## 🚀 快速部署
-
-### 1. 创建 Cloudflare D1 数据库
-在 Cloudflare 控制台或使用 Wrangler 创建名为 `music-db` 的 D1 数据库，并将获得的 `database_id` 填入 `wrangler.toml`。
-
-### 2. 配置 GitHub Repository Secrets
-在仓库 `Settings -> Secrets and variables -> Actions` 中添加：
-- `CF_API_TOKEN`：具备 Workers 与 D1 编辑权限的 Cloudflare API Token
-- `CF_ACCOUNT_ID`：Cloudflare 账户 ID
-- `CF_D1_DATABASE_ID`：D1 数据库 ID
-- `ACCESS_TOKEN`：（可选）播放器与订阅源访问密钥
-- `ADMIN_PASSWORD`：`/admin` 管理后台登录密码
-
-### 3. 触发部署与初始数据同步
-1. 推送代码到 `main` 分支（或手动触发 Actions 中的 `Deploy Music Hub Worker`），会自动初始化 `schema.sql` 并发布 Worker。
-2. 手动运行一次 Actions 中的 `Sync Music Hub Charts & Lyrics`，拉取初始榜单与歌词到 D1。
-
-## 📱 使用方式
-
-- **网页/手机听歌**：访问 `https://你的域名/player?token=你的ACCESS_TOKEN`
-- **管理后台**：访问 `https://你的域名/admin`
-- **MusicFree 订阅源**：在 MusicFree 的「插件管理 -> 从网络安装」填入：
-  `https://你的域名/musicfree.json?token=你的ACCESS_TOKEN`
-
-## ⚠️ 免责声明
-本项目仅用于个人技术学习与架构研究，所有音频与元数据均来源于公开第三方接口或官方直连，请遵守当地法律法规与版权协议。
+│   ├── worker.js            # Cloudflare Worker 核心网关、多源竞速引擎、API 与动态插件下发
+│   ├── player_html.js       # Web / PWA 双主题播放器前端
+│   └── admin_html.js        # 后台控制中心前端（含二维码生成、压测与调试实验室）
+├── plugins/                 # 可选纯静态 MusicFree 插件脚本（由根目录 plugins.json 索引）
+│   ├── music-hub-agg.js
+│   ├── music-hub-bili.js
+│   └── music-hub-msr.js
+├── plugins.json             # 静态版 MusicFree 订阅清单
+├── schema.sql               # D1 数据库表结构、FTS5 全文索引及初始策略配置
+├── sync.py                  # GitHub Actions 每日定时同步榜单与歌词脚本
+├── wrangler.toml            # Cloudflare Worker 与 D1/R2 绑定配置
+└── .github/workflows/
+    ├── deploy.yml           # 自动应用 D1 Schema、部署 Worker 并同步 Secrets
+    └── sync.yml             # 每日定时同步榜单/歌词（含 45 天空提交保活防止调度停用）
