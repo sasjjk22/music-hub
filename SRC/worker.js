@@ -3653,40 +3653,23 @@ module.exports = {
         return new Response(pluginCode, { headers: { "Content-Type": "application/javascript; charset=utf-8" } });
       }
 
-      if (path === "/kuwo.js") {
-        const cfg = await getRuntimeCfg(env);
-        const mergedJunk = [...new Set([...DEFAULT_JUNK_WORDS, ...(cfg.junkWords || [])])];
+if (path === "/kuwo.js") {
         const kuwoCode = `"use strict";
 const axios = require("axios");
 const SRC_URL = ${JSON.stringify(origin + "/s/" + tkSeg + "/kuwo.js")};
 const UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
-const JUNK = ${JSON.stringify(mergedJunk)};
-const EXTRA_RE = [
-  [new RegExp("(?:^|[^a-z0-9])dj(?:[^a-z0-9]|$)|dj舞曲|dj热播|dj抖音|dj车载|dj慢摇|dj电音", "i"), "dj"],
-  [new RegExp("remix", "i"), "remix"],
-  [new RegExp("纯音乐|纯钢琴|instrumental|钢琴曲|演奏版|轻音乐", "i"), "纯音乐"],
-  [new RegExp("翻唱|吉他版|弹唱|翻奏|串烧|慢摇|夜店版|车载版|抖音版|热播版|加快版|加速版|降调版|降速版|女声版|男声版|烟嗓版", "i"), "翻唱"]
-];
-function isBadKw(name, artist, album, query) {
-  var meta = (String(name || "") + " " + String(artist || "") + " " + String(album || "")).toLowerCase();
-  var ql = String(query || "").toLowerCase();
-  if (JUNK.some(function(w) { return meta.indexOf(w) >= 0 && ql.indexOf(w) < 0; })) return true;
-  for (var i = 0; i < EXTRA_RE.length; i++) {
-    if (EXTRA_RE[i][0].test(meta) && ql.indexOf(EXTRA_RE[i][1]) < 0 && !EXTRA_RE[i][0].test(ql)) return true;
-  }
-  return false;
-}
+const JUNK = ["dj版", "dj舞曲", "伴奏", "喊麦", "铃声", "广场舞", "卡拉ok", "消音版"];
 module.exports = {
   platform: "MusicHub·酷我直连",
   author: "MusicHub",
-  version: "1.2.0",
+  version: "1.1.0",
   srcUrl: SRC_URL,
   cacheControl: "no-cache",
-  supportedSearchType: ["music", "lyric"],
+  supportedSearchType: ["music"],
   async search(query, page, type) {
-    if (type !== "music" && type !== "lyric") return { isEnd: true, data: [] };
+    if (type !== "music") return { isEnd: true, data: [] };
     const { data } = await axios.get("https://search.kuwo.cn/r.s", {
-      params: { all: query, ft: "music", itemset: "web_2013", client: "kt", pn: page - 1, rn: 24, rformat: "json", encoding: "utf8" },
+      params: { all: query, ft: "music", itemset: "web_2013", client: "kt", pn: page - 1, rn: 20, rformat: "json", encoding: "utf8" },
       headers: { "User-Agent": UA }, timeout: 8000
     });
     var blocks = String(data || "").split(new RegExp("\\\\}\\\\s*,\\\\s*\\\\{")), out = [];
@@ -3694,39 +3677,30 @@ module.exports = {
       var rid = (blocks[i].match(new RegExp("MUSIC_(\\\\d+)")) || [])[1];
       var name = (blocks[i].match(new RegExp("['\\"]?NAME['\\"]?\\\\s*:\\\\s*['\\"]([^'\\"]*)['\\"]")) || [])[1] || "";
       if (!rid || !name) continue;
+      var low = name.toLowerCase(), ql = String(query || "").toLowerCase();
+      if (JUNK.some(function(w) { return low.indexOf(w) >= 0 && ql.indexOf(w) < 0; })) continue;
       var artist = ((blocks[i].match(new RegExp("['\\"]?ARTIST['\\"]?\\\\s*:\\\\s*['\\"]([^'\\"]*)['\\"]")) || [])[1] || "未知歌手").replace(new RegExp("&", "g"), " / ");
       var album = (blocks[i].match(new RegExp("['\\"]?ALBUM['\\"]?\\\\s*:\\\\s*['\\"]([^'\\"]*)['\\"]")) || [])[1] || "";
-      if (isBadKw(name, artist, album, query)) continue;
       var dur = Number((blocks[i].match(new RegExp("['\\"]?DURATION['\\"]?\\\\s*:\\\\s*['\\"]?(\\\\d+)['\\"]?")) || [])[1] || 0);
       out.push({ id: rid, title: name, artist: artist, album: album, duration: dur, artwork: "https://artistpicserver.kuwo.cn/pic.web?corp=kuwo&type=rid_pic&pictype=url&size=300&rid=" + rid });
     }
-    return { isEnd: blocks.length < 20, data: out };
+    return { isEnd: out.length < 15, data: out };
   },
   async getMediaSource(item, quality) {
     var brList = quality === "low" ? ["128kmp3"] : (quality === "standard" ? ["192kmp3", "128kmp3"] : ["320kmp3", "192kmp3", "128kmp3"]);
-    var dur = Number(item.duration || 0);
     for (var i = 0; i < brList.length; i++) {
       try {
         const { data } = await axios.get("https://mobi.kuwo.cn/mobi.s", { params: { f: "web", user: 0, source: "kwplayer_ar_8.5.5.0_apk_keluze.apk", type: "convert_url_with_sign", rid: item.id, br: brList[i] }, headers: { "User-Agent": UA, Referer: "https://www.kuwo.cn/" }, timeout: 5500 });
         var txt = String(data || ""), m = txt.match(new RegExp("url=(http[^\\\\s\\\\r\\\\n]+)"));
         var u = m ? m[1] : (data && data.data && data.data.url) || "";
-        if (!u || txt.indexOf("ekey=") >= 0 || u.indexOf("panspace") >= 0 || u.indexOf("/404") >= 0) continue;
-        if (dur >= 90) {
-          try {
-            var hr = await axios.get(u, { headers: { Range: "bytes=0-0", Referer: "https://www.kuwo.cn/", "User-Agent": UA }, timeout: 4000 });
-            var cr = (hr.headers && hr.headers["content-range"]) || "", cm = cr.match(new RegExp("/(\\\\d+)"));
-            var cl = cm ? Number(cm[1]) : Number((hr.headers && hr.headers["content-length"]) || 0);
-            if (cl > 0 && cl < Math.max(320 * 1024, dur * 8 * 1024)) continue;
-          } catch (_) {}
-        }
-        return { url: u, headers: { Referer: "https://www.kuwo.cn/", "User-Agent": UA } };
+        if (u && txt.indexOf("ekey=") < 0) return { url: u, headers: { Referer: "https://www.kuwo.cn/", "User-Agent": UA } };
       } catch (_) {}
     }
     try {
       const { data } = await axios.get("https://wapi.kuwo.cn/api/v1/www/music/playUrl", { params: { mid: item.id, type: "music" }, headers: { "User-Agent": UA, Referer: "https://www.kuwo.cn/" }, timeout: 5500 });
-      if (data && data.data && data.data.url && data.data.url.indexOf("panspace") < 0) return { url: data.data.url, headers: { Referer: "https://www.kuwo.cn/", "User-Agent": UA } };
+      if (data && data.data && data.data.url) return { url: data.data.url, headers: { Referer: "https://www.kuwo.cn/", "User-Agent": UA } };
     } catch (_) {}
-    throw new Error("酷我VIP限制或无完整直链");
+    throw new Error("酷我VIP限制或无直链");
   },
   async getLyric(item) {
     try {
@@ -3748,6 +3722,94 @@ module.exports = {
   }
 };`;
         return new Response(kuwoCode, { headers: { "Content-Type": "application/javascript; charset=utf-8" } });
+      }
+      if (path === "/bili.js") {
+        const biliCode = `"use strict";
+const axios = require("axios");
+const CryptoJS = require("crypto-js");
+const SRC_URL = ${JSON.stringify(origin + "/s/" + tkSeg + "/bili.js")};
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const TAB = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52];
+const NOISE = ["翻唱", "cover", "教学", "吉他", "钢琴", "伴奏", "鬼畜", "dj版", "reaction", "指弹", "弹唱", "二创", "纯音乐", "演奏", "女声版", "男声版", "八音盒", "古筝", "ai翻唱"];
+let authCache = { b3: "", b4: "", img: "", sub: "", ts: 0 };
+function cleanTitle(s) {
+  return String(s || "").replace(new RegExp("<[^>]+>", "g"), "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+}
+function toSec(d) {
+  var p = String(d || "").split(":").map(Number);
+  return p.length === 2 ? p[0] * 60 + p[1] : (p.length === 3 ? p[0] * 3600 + p[1] * 60 + p[2] : 0);
+}
+async function getAuth() {
+  var now = Date.now();
+  if (authCache.b3 && authCache.img && now - authCache.ts < 1800000) return authCache;
+  const r1 = await axios.get("https://api.bilibili.com/x/frontend/finger/spi", { headers: { "User-Agent": UA, Referer: "https://www.bilibili.com/" }, timeout: 6000 });
+  var s = r1.data?.data || {}, ck = "buvid3=" + (s.b_3 || "") + "; buvid4=" + (s.b_4 || "");
+  const r2 = await axios.get("https://api.bilibili.com/x/web-interface/nav", { headers: { "User-Agent": UA, Referer: "https://www.bilibili.com/", Cookie: ck }, timeout: 6000 });
+  var w = r2.data?.data?.wbi_img || {};
+  authCache = { b3: s.b_3 || "", b4: s.b_4 || "", img: (w.img_url || "").split("/").pop().split(".")[0], sub: (w.sub_url || "").split("/").pop().split(".")[0], ts: now };
+  return authCache;
+}
+function wbiQs(params, img, sub) {
+  var orig = img + sub, key = TAB.map(function(i) { return orig[i] || ""; }).join("").slice(0, 32);
+  var all = Object.assign({}, params, { wts: Math.floor(Date.now() / 1000) });
+  var q = Object.keys(all).sort().map(function(k) { return encodeURIComponent(k) + "=" + encodeURIComponent(String(all[k]).replace(/[!'()*]/g, "")); }).join("&");
+  return q + "&w_rid=" + CryptoJS.MD5(q + key).toString();
+}
+module.exports = {
+  platform: "MusicHub·B站直连",
+  author: "MusicHub",
+  version: "1.3.0",
+  srcUrl: SRC_URL,
+  cacheControl: "no-cache",
+  supportedSearchType: ["music"],
+  async search(query, page, type) {
+    if (type !== "music") return { isEnd: true, data: [] };
+    const auth = await getAuth(), ql = String(query || "").toLowerCase();
+    const qs = wbiQs({ search_type: "video", keyword: query, page: page, page_size: 20 }, auth.img, auth.sub);
+    const { data } = await axios.get("https://api.bilibili.com/x/web-interface/wbi/search/type?" + qs, {
+      headers: { "User-Agent": UA, Referer: "https://www.bilibili.com/", Cookie: "buvid3=" + auth.b3 + "; buvid4=" + auth.b4 }, timeout: 8000
+    });
+    var raw = data?.data?.result || [];
+    var list = raw.filter(function(it) {
+      var d = toSec(it.duration), t = cleanTitle(it.title).toLowerCase();
+      if (d < 30 || d > 900) return false;
+      return !NOISE.some(function(w) { return t.indexOf(w) >= 0 && ql.indexOf(w) < 0; });
+    });
+    return {
+      isEnd: raw.length < 20,
+      data: list.map(function(it) { return { id: it.bvid, bvid: it.bvid, title: cleanTitle(it.title), artist: it.author || "UP主", artwork: it.pic?.startsWith("//") ? "https:" + it.pic : it.pic, duration: toSec(it.duration) }; })
+    };
+  },
+  async getMediaSource(item, quality) {
+    const auth = await getAuth(), bvid = item.bvid || item.id, ck = "buvid3=" + auth.b3 + "; buvid4=" + auth.b4;
+    const pr = await axios.get("https://api.bilibili.com/x/player/pagelist?bvid=" + bvid, { headers: { "User-Agent": UA, Referer: "https://www.bilibili.com/" }, timeout: 6000 });
+    var cid = pr.data?.data?.[0]?.cid; if (!cid) throw new Error("获取 CID 失败");
+    const { data } = await axios.get("https://api.bilibili.com/x/player/playurl?bvid=" + bvid + "&cid=" + cid + "&qn=80&fnval=4048&otype=json", {
+      headers: { "User-Agent": UA, Referer: "https://www.bilibili.com/video/" + bvid, Cookie: ck }, timeout: 8000
+    });
+    var audios = data?.data?.dash?.audio || [];
+    if (audios.length) {
+      audios.sort(function(a, b) { return (b.bandwidth || 0) - (a.bandwidth || 0); });
+      var idx = quality === "low" ? audios.length - 1 : (quality === "standard" ? Math.min(1, audios.length - 1) : 0);
+      var p = audios[idx] || audios[0];
+      return { url: p.baseUrl || p.base_url || p.backupUrl?.[0], headers: { Referer: "https://www.bilibili.com/", "User-Agent": UA }, userAgent: UA };
+    }
+    const mp4 = await axios.get("https://api.bilibili.com/x/player/playurl?bvid=" + bvid + "&cid=" + cid + "&qn=64&fnval=1&otype=json", {
+      headers: { "User-Agent": UA, Referer: "https://www.bilibili.com/video/" + bvid, Cookie: ck }, timeout: 8000
+    });
+    var durl = mp4.data?.data?.durl?.[0]?.url;
+    if (durl) return { url: durl, headers: { Referer: "https://www.bilibili.com/", "User-Agent": UA }, userAgent: UA };
+    throw new Error("未获取到B站音频流");
+  },
+  async getLyric(item) {
+    try {
+      const { data } = await axios.get("https://lrclib.net/api/search", { params: { q: cleanTitle(item.title).split(" ")[0] }, timeout: 4500 });
+      if (Array.isArray(data) && data[0]) return { rawLrc: data[0].syncedLyrics || data[0].plainLyrics || "" };
+    } catch (_) {}
+    return { rawLrc: "" };
+  }
+};`;
+        return new Response(biliCode, { headers: { "Content-Type": "application/javascript; charset=utf-8" } });
       }
 
       if (path === "/msr.js") {
