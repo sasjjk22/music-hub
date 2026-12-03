@@ -3453,7 +3453,7 @@ function raceFirst(tasks) {
 module.exports = {
   platform: "MusicHub·自建云端",
   author: "MusicHub",
-  version: "3.5.2",
+  version: "3.5.3",
   srcUrl: SRC_URL,
   cacheControl: "no-cache",
   supportedSearchType: ["music", "album", "artist", "sheet", "lyric"],
@@ -4186,9 +4186,7 @@ send(EVENT_NAMES.inited, {
         const plugins = [
           { name: "MusicHub·自建云端", url: `${origin}/s/${tkSeg}/music-hub.js`, version: "3.5.5" },
         
-          { name: "MusicHub·网易聚合", url: `${origin}/s/${tkSeg}/netease.js`, version: "1.0.0" },
-          { name: "MusicHub·QQ解析", url: `${origin}/s/${tkSeg}/qq.js`, version: "1.0.0" },
-          { name: "MusicHub·咪咕直连", url: `${origin}/s/${tkSeg}/migu.js`, version: "1.0.0" },
+          
           ];
           if (isOn("kuwo")) plugins.push({ name: "MusicHub·酷我直连", url: `${origin}/s/${tkSeg}/kuwo.js`, version: "1.2.0" });
         if (isOn("bili")) plugins.push({ name: "MusicHub·B站直连", url: `${origin}/s/${tkSeg}/bili.js`, version: "1.4.0" });
