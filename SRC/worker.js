@@ -569,10 +569,46 @@ function summarizeAggregateError(error, max = 3) {
   return out.join(",") || "unknown";
 }
 
-function isJunkTitle(title, query = "", junkList = DEFAULT_JUNK_WORDS) {
-  if (!junkList || !junkList.length) return false;
-  const t = (title || "").toLowerCase(), q = (query || "").toLowerCase();
-  return junkList.some((w) => t.includes(w) && !q.includes(w));
+function hasUnwantedVariantToken(metaText, queryText = "") {
+  const m = toSimplified(decodeHtml(metaText)).toLowerCase();
+  const q = toSimplified(decodeHtml(queryText)).toLowerCase();
+  if (!m) return false;
+  const checks = [
+    [/(?:^|[^a-z0-9])dj(?:[^a-z0-9]|$)|dj舞曲|dj热播|dj抖音|dj车载|dj慢摇|dj电音/, "dj"],
+    [/remix/i, "remix"],
+    [/串烧/, "串烧"],
+    [/慢摇/, "慢摇"],
+    [/rework/i, "rework"],
+    [/bootleg/i, "bootleg"],
+    [/mashup/i, "mashup"],
+    [/夜店版/, "夜店"],
+    [/车载版/, "车载"],
+    [/抖音版/, "抖音"],
+    [/热播版/, "热播"],
+    [/加快版|加速版/, "加速"],
+    [/降调版|降速版/, "降调"],
+    [/升调版/, "升调"],
+    [/女声版/, "女声"],
+    [/男声版/, "男声"],
+    [/烟嗓版/, "烟嗓"],
+    [/戏腔版/, "戏腔"],
+    [/唢呐版/, "唢呐"],
+    [/二胡版/, "二胡"],
+    [/古筝版/, "古筝"],
+    [/八音盒/, "八音盒"],
+    [/铃声版/, "铃声"],
+  ];
+  for (const [re, kw] of checks) {
+    if (re.test(m) && !q.includes(kw) && !re.test(q)) return true;
+  }
+  return false;
+}
+
+function isJunkTitle(title, query = "", junkList = DEFAULT_JUNK_WORDS, artist = "", album = "") {
+  const meta = toSimplified(decodeHtml([title, Array.isArray(artist) ? artist.join(" ") : artist, album].join(" "))).toLowerCase();
+  const q = toSimplified(decodeHtml(query || "")).toLowerCase();
+  if (junkList && junkList.length && junkList.some((w) => meta.includes(w) && !q.includes(w))) return true;
+  return hasUnwantedVariantToken(meta, q);
 }
 
 function decodeBase64Utf8(b64) {
@@ -638,9 +674,16 @@ async function verifyNot30sTrial(url, durationSec, extraHeaders = {}, minBitrate
   }
 }
 
-function hasBadVariantMeta(title, artist = "", album = "") {
-  const meta = decodeHtml([title, Array.isArray(artist) ? artist.join(" ") : artist, album].join(" ")).toLowerCase();
-  return /(纯音乐|纯钢琴|instrumental|钢琴曲|钢琴演奏|演奏版|器乐版|背景音乐|轻音乐|伴奏版|卡拉.?ok|翻唱|cover|吉他版|弹唱|翻奏|dj版)/i.test(meta);
+function hasBadVariantMeta(title, artist = "", album = "", query = "") {
+  const meta = toSimplified(decodeHtml([title, Array.isArray(artist) ? artist.join(" ") : artist, album].join(" "))).toLowerCase();
+  const q = toSimplified(decodeHtml(query || "")).toLowerCase();
+  if (hasUnwantedVariantToken(meta, q)) return true;
+  const rules = [
+    [/纯音乐|纯钢琴|instrumental|钢琴曲|钢琴演奏|演奏版|器乐版|背景音乐|轻音乐/i, ["纯音乐", "钢琴", "instrumental", "器乐", "轻音乐", "bgm"]],
+    [/伴奏版|卡拉.?ok/i, ["伴奏", "卡拉ok", "karaoke"]],
+    [/翻唱|(?:^|[^a-z0-9])cover(?:[^a-z0-9]|$)|吉他版|弹唱|翻奏/i, ["翻唱", "cover", "吉他", "弹唱", "翻奏"]],
+  ];
+  return rules.some(([re, kws]) => re.test(meta) && !kws.some((k) => q.includes(k)));
 }
 
 const HARD_ARTISTS = ["周杰伦", "jay chou", "林俊杰", "陈奕迅", "taylor swift", "五月天", "邓紫棋", "薛之谦", "陶喆", "王力宏"];
@@ -689,8 +732,8 @@ function pushDebugTrace(trace, line) {
 
 function scoreCandidate(cTitle, cArtist, oTitle, oArtist, cDur, oDur, junkWords = DEFAULT_JUNK_WORDS, strictArtist = false, cAlbum = "") {
   const raw = toSimplified(decodeHtml(cTitle)).toLowerCase(), ro = toSimplified(decodeHtml(oTitle)).toLowerCase();
-  if (!raw || hasBadVariantMeta(cTitle, cArtist, cAlbum)) return -999;
-  if (junkWords.some((w) => raw.includes(w) && !ro.includes(w))) return -999;
+  if (!raw || hasBadVariantMeta(cTitle, cArtist, cAlbum, oTitle)) return -999;
+  if (isJunkTitle(cTitle, oTitle, junkWords, cArtist, cAlbum)) return -999;
   const d = Number(cDur || 0), od = Number(oDur || 0);
   if (od >= 90 && d > 0 && (d <= 65 || d < od * 0.72)) return -999;
   if (strictArtist && oArtist && !artistIdentityMatches(cArtist, oArtist)) return -999;
@@ -736,9 +779,9 @@ async function liveSearchSongs(query, limit = 40, page = 1, junkList = DEFAULT_J
       continue;
     }
     for (const song of result.value) {
-      if (!song?.name || isJunkTitle(song.name, query, junkList)) continue;
       const item = mapNeteaseSong(song);
-      if (!item || seen.has(item.norm_key)) continue;
+      if (!item || hasBadVariantMeta(item.title, item.artist, item.album, query) || isJunkTitle(item.title, query, junkList, item.artist, item.album)) continue;
+      if (seen.has(item.norm_key)) continue;
       seen.add(item.norm_key);
       out.push(item);
     }
@@ -781,7 +824,7 @@ async function liveSearchGdSongsWithMeta(query, limit = 30, page = 1, junkList =
       const title = String(item?.name || "").trim();
       const artist = Array.isArray(item?.artist) ? item.artist.join(" / ") : String(item?.artist || "");
       const album = String(item?.album || "");
-      if (!title || hasBadVariantMeta(title, artist, album) || isJunkTitle(title, query, junkList)) continue;
+      if (!title || hasBadVariantMeta(title, artist, album, query) || isJunkTitle(title, query, junkList, artist, album)) continue;
       if (artistHint) {
         if (!artistIdentityMatches(artist, artistHint)) continue;
       } else {
@@ -1686,7 +1729,7 @@ async function raceMigu(song, ids = {}, trace = [], endpoint = MIGU_DEFAULT_BASE
 async function liveSearchMiguSongs(query, limit = 15, page = 1, junkList = DEFAULT_JUNK_WORDS, artistHint = "") {
   const list = await searchMiguCandidates({ title: artistHint ? "" : query, artist: artistHint || "" }, MIGU_DEFAULT_BASE, page, 3800);
   return list.slice(0, limit).filter((item) => {
-    if (hasBadVariantMeta(item.title, item.artist, item.album) || isJunkTitle(item.title, query, junkList)) return false;
+    if (hasBadVariantMeta(item.title, item.artist, item.album, query) || isJunkTitle(item.title, query, junkList, item.artist, item.album)) return false;
     return artistHint ? artistIdentityMatches(item.artist, artistHint) : searchQueryRelevant(query, item.title, item.artist, item.album);
   }).map((item) => ({ id: 0, norm_key: makeNormKey(item.title, item.artist || "未知歌手"), title: item.title, artist: item.artist || "未知歌手", album: item.album || "", cover: httpsCover(item.cover || ""), duration: item.duration || 0, category: "咪咕音乐", source_ids_json: JSON.stringify({ migu: item.contentId }), ext_source: "migu", ext_id: item.contentId }));
 }
@@ -1852,6 +1895,13 @@ async function resolvePlayUrl(song, quality, env, prefer = "", skip = "", forceT
   } else if (prefer === "kuwo") {
     if (!isEnabled("kuwo")) return { error: "酷我音源已在后台停用", tier, trace, outcomes, ...(debugMode ? { debugSources } : {}) };
     addPool("kuwo", 8, (st) => raceKuwoAll(song, ids, st, cfg.junkWords, tier, reqMs));
+  } else if (prefer === "gdstudio") {
+    if (!isEnabled("gdstudio")) return { error: "GDStudio 音源已在后台停用", tier, trace, outcomes, ...(debugMode ? { debugSources } : {}) };
+    addPool("gdstudio", 10, (st) => raceGDStudio(song, ids, st, srcMap.get("gdstudio")?.endpoint || "https://music-api.gdstudio.xyz/api.php", cfg.junkWords, reqMs, strictIdCheck));
+    if (ids.netease && isEnabled("meting")) addPool("meting", 14, (st) => raceMeting(srcMap.get("meting")?.endpoint || "https://api.injahow.cn/meting/", "meting_injahow", ids.netease, song.duration, st, reqMs));
+  } else if (prefer === "vkeys") {
+    if (!isEnabled("vkeys")) return { error: "VKeys 音源已在后台停用", tier, trace, outcomes, ...(debugMode ? { debugSources } : {}) };
+    addPool("vkeys", 12, (st) => raceVKeys(song, ids, st, srcMap.get("vkeys")?.endpoint || "https://api.vkeys.cn/v2/music", cfg.junkWords, tier, strictIdCheck, reqMs));
   } else {
     addPool("kuwo", 8, (st) => raceKuwoAll(song, ids, st, cfg.junkWords, tier, reqMs));
     addPool("gdstudio", 10, (st) => raceGDStudio(song, ids, st, srcMap.get("gdstudio")?.endpoint || "https://music-api.gdstudio.xyz/api.php", cfg.junkWords, reqMs, strictIdCheck));
@@ -2244,6 +2294,162 @@ async function fetchLiveLyric(extSource, extId, title, artist, durationSec = 0, 
   candidates.sort((a, b) => b.rank - a.rank);
   return candidates[0];
 }
+async function searchLyricsCandidates(query, page = 1, sourceFilter = "all") {
+  const q = String(query || "").trim();
+  if (!q) return { items: [], hasMore: false };
+  const p = Math.max(1, Number(page || 1));
+  const want = (s) => sourceFilter === "all" || sourceFilter === s;
+  const buckets = { netease: [], qq: [], kugou: [], kuwo: [], lrclib: [] };
+  const tasks = [];
+
+  if (want("netease")) {
+    tasks.push((async () => {
+      const offset = (p - 1) * 8;
+      const r = await fetchTimeout(`https://music.163.com/api/cloudsearch/pc?s=${encodeURIComponent(q)}&type=1&limit=8&offset=${offset}`, { headers: NE_HEADERS }, 3500);
+      const list = (await r.json())?.result?.songs || [];
+      for (const s of list) {
+        const mapped = mapNeteaseSong(s);
+        if (!mapped || !mapped.ext_id) continue;
+        buckets.netease.push({
+          lrc_source: "netease",
+          lrc_id: mapped.ext_id,
+          title: mapped.title,
+          artist: mapped.artist,
+          album: (mapped.album ? mapped.album + " · " : "") + "词源: 网易云",
+          artwork: mapped.cover || "",
+        });
+      }
+    })().catch(() => {}));
+  }
+
+  if (want("qq") && p === 1) {
+    tasks.push((async () => {
+      const r = await fetchTimeout(`https://api.vkeys.cn/v2/music/tencent?word=${encodeURIComponent(q)}`, { headers: { "User-Agent": UA } }, 3500);
+      const raw = (await r.json())?.data;
+      const arr = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+      for (const it of arr.slice(0, 8)) {
+        const lid = String(it.mid || it.id || "");
+        if (!lid) continue;
+        buckets.qq.push({
+          lrc_source: "qq",
+          lrc_id: lid,
+          title: String(it.song || it.name || q),
+          artist: String(it.singer || it.artist || "未知歌手"),
+          album: (it.album ? it.album + " · " : "") + "词源: QQ音乐",
+          artwork: String(it.cover || ""),
+        });
+      }
+    })().catch(() => {}));
+  }
+
+  if (want("kugou") && p === 1) {
+    tasks.push((async () => {
+      const r = await fetchTimeout(`https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${encodeURIComponent(q)}&duration=0`, { headers: { "User-Agent": UA } }, 3500);
+      const cands = (await r.json())?.candidates || [];
+      for (const c of cands.slice(0, 8)) {
+        if (!c.id || !c.accesskey) continue;
+        buckets.kugou.push({
+          lrc_source: "kugou",
+          lrc_id: `${c.id}:${c.accesskey}`,
+          title: String(c.song || q),
+          artist: String(c.singer || "未知歌手"),
+          album: "词源: 酷狗音乐",
+          artwork: "",
+        });
+      }
+    })().catch(() => {}));
+  }
+
+  if (want("kuwo")) {
+    tasks.push((async () => {
+      const r = await fetchTimeout(`http://search.kuwo.cn/r.s?all=${encodeURIComponent(q)}&ft=music&itemset=web_2013&client=kt&pn=${p - 1}&rn=8&rformat=json&encoding=utf8`, { headers: { "User-Agent": UA } }, 3500);
+      const txt = await r.text();
+      for (const blk of txt.split(/\}\s*,\s*\{/).slice(0, 8)) {
+        const rid = (blk.match(/MUSIC_(\d+)/) || [])[1];
+        if (!rid) continue;
+        const nm = decodeHtml((blk.match(/['"]?NAME['"]?\s*:\s*['"]([^'"]*)['"]/) || [])[1] || "");
+        const ar = decodeHtml((blk.match(/['"]?ARTIST['"]?\s*:\s*['"]([^'"]*)['"]/) || [])[1] || "").replace(/&/g, " / ");
+        const al = decodeHtml((blk.match(/['"]?ALBUM['"]?\s*:\s*['"]([^'"]*)['"]/) || [])[1] || "");
+        if (!nm) continue;
+        buckets.kuwo.push({
+          lrc_source: "kuwo",
+          lrc_id: rid,
+          title: nm,
+          artist: ar || "未知歌手",
+          album: (al ? al + " · " : "") + "词源: 酷我音乐",
+          artwork: "",
+        });
+      }
+    })().catch(() => {}));
+  }
+
+  if (want("lrclib") && p === 1) {
+    tasks.push((async () => {
+      const r = await fetchTimeout(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, {}, 3500);
+      const arr = await r.json();
+      if (!Array.isArray(arr)) return;
+      for (const it of arr.slice(0, 6)) {
+        if (!it?.id || (!it.syncedLyrics && !it.plainLyrics)) continue;
+        buckets.lrclib.push({
+          lrc_source: "lrclib",
+          lrc_id: String(it.id),
+          title: String(it.trackName || it.name || q),
+          artist: String(it.artistName || "未知歌手"),
+          album: (it.albumName ? it.albumName + " · " : "") + "词源: LRCLIB" + (it.syncedLyrics ? " (同步)" : " (纯文本)"),
+          artwork: "",
+        });
+      }
+    })().catch(() => {}));
+  }
+
+  await raceWithDeadline(Promise.allSettled(tasks), 3800).catch(() => {});
+  const order = ["netease", "qq", "kugou", "kuwo", "lrclib"];
+  const items = [];
+  for (let i = 0; i < 8; i++) {
+    for (const k of order) {
+      if (buckets[k][i]) items.push(buckets[k][i]);
+    }
+  }
+  return { items, hasMore: buckets.netease.length >= 8 || buckets.kuwo.length >= 8 };
+}
+
+async function fetchSpecificLyric(source, id) {
+  const src = String(source || "").toLowerCase(), lid = String(id || "").trim();
+  if (!src || !lid) return { rawLrc: "", translation: "" };
+  try {
+    if (src === "netease") {
+      const d = await (await fetchTimeout(`https://music.163.com/api/song/lyric?id=${encodeURIComponent(lid)}&lv=-1&kv=-1&tv=-1`, { headers: NE_HEADERS }, 3500)).json();
+      return { rawLrc: cleanLrcText(d?.lrc?.lyric || ""), translation: cleanLrcText(d?.tlyric?.lyric || ""), source: "netease" };
+    }
+    if (src === "qq") {
+      const qs = /^\d+$/.test(lid) ? `id=${encodeURIComponent(lid)}` : `mid=${encodeURIComponent(lid)}`;
+      const d = await (await fetchTimeout(`https://api.vkeys.cn/v2/music/tencent/lyric?${qs}`, { headers: { "User-Agent": UA } }, 3500)).json();
+      return { rawLrc: cleanLrcText(d?.data?.lrc || ""), translation: cleanLrcText(d?.data?.trans || ""), source: "qq" };
+    }
+    if (src === "kugou") {
+      const [cid, accesskey] = lid.split(":");
+      if (!cid || !accesskey) return { rawLrc: "", translation: "" };
+      const dl = await (await fetchTimeout(`https://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(cid)}&accesskey=${encodeURIComponent(accesskey)}&fmt=lrc&charset=utf8`, { headers: { "User-Agent": UA } }, 3500)).json();
+      return { rawLrc: cleanLrcText(decodeBase64Utf8(dl?.content || "")), translation: "", source: "kugou" };
+    }
+    if (src === "kuwo") {
+      const list = (await (await fetchTimeout(`https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${encodeURIComponent(lid)}`, { headers: { "User-Agent": UA } }, 3500)).json())?.data?.lrclist;
+      if (Array.isArray(list) && list.length) {
+        const lrc = list.map((row) => `[${String(Math.floor(Number(row.time || 0) / 60)).padStart(2, "0")}:${(Number(row.time || 0) % 60).toFixed(2).padStart(5, "0")}]${row.lineLyric || ""}`).join("\n");
+        return { rawLrc: cleanLrcText(lrc), translation: "", source: "kuwo" };
+      }
+    }
+    if (src === "lrclib") {
+      const d = await (await fetchTimeout(`https://lrclib.net/api/get/${encodeURIComponent(lid)}`, {}, 3500)).json();
+      return { rawLrc: cleanLrcText(d?.syncedLyrics || d?.plainLyrics || ""), translation: "", source: "lrclib" };
+    }
+    if (src === "msr") {
+      const u = (await (await fetchTimeout(`https://monster-siren.hypergryph.com/api/song/${encodeURIComponent(lid)}`, {}, 3500)).json())?.data?.lyricUrl;
+      if (u) return { rawLrc: cleanLrcText(await (await fetchTimeout(u, {}, 3500)).text()), translation: "", source: "msr" };
+    }
+  } catch {}
+  return { rawLrc: "", translation: "" };
+}
 
 function isSafeExternalUrl(raw) {
   try {
@@ -2276,7 +2482,7 @@ export default {
       if (request.method === "OPTIONS") return json({ ok: true });
       const url = new URL(request.url);
       let path = url.pathname, pathToken = "";
-      const shareRoute = path.match(/^\/s\/([^/]+)\/(musicfree\.json|music-hub\.js|lx-source\.js|bili\.js|kuwo\.js|msr\.js)$/);
+      const shareRoute = path.match(/^\/s\/([^/]+)\/(musicfree\.json|music-hub\.js|netease\.js|qq\.js|migu\.js|lx-source\.js|bili\.js|kuwo\.js|msr\.js)$/);
       if (shareRoute) { pathToken = decodeURIComponent(shareRoute[1]); path = "/" + shareRoute[2]; }
 
       if (path === "/" || path === "/player") return html(PLAYER_HTML, 200, { "Cache-Control": "public, max-age=0, must-revalidate" });
@@ -2842,9 +3048,22 @@ export default {
       }
       if (path === "/api/search") {
         const q = (url.searchParams.get("q") || "").trim(), page = Math.max(1, Number(url.searchParams.get("page") || 1));
+        const srcOnly = (url.searchParams.get("source") || "").trim().toLowerCase();
         const wantDebug = url.searchParams.get("debug") === "1";
         if (!q) return json({ songs: [] });
         const cfg = await getRuntimeCfg(env);
+        if (srcOnly === "migu") {
+          return withEdgeCache(ctx, `/search_migu/${encodeURIComponent(q)}/${page}`, 300, async (ttl) => {
+            const songs = await filterBlockedSongs(env, await liveSearchMiguSongs(q, 24, page, cfg.junkWords).catch(() => []));
+            return json({ page, hasMore: songs.length >= 15, songs }, 200, songs.length ? { "Cache-Control": `public, max-age=${ttl}` } : { "X-Skip-Cache": "1" });
+          });
+        }
+        if (srcOnly === "netease") {
+          return withEdgeCache(ctx, `/search_ne/${encodeURIComponent(q)}/${page}`, 300, async (ttl) => {
+            const songs = await filterBlockedSongs(env, await liveSearchSongs(q, 30, page, cfg.junkWords).catch(() => []));
+            return json({ page, hasMore: songs.length >= 25, songs }, 200, songs.length ? { "Cache-Control": `public, max-age=${ttl}` } : { "X-Skip-Cache": "1" });
+          });
+        }
         const debugAllowed = wantDebug && (await isDebugAllowed(request, env, cfg));
         const runSearch = async (ttl) => {
           const debugLog = debugAllowed ? [] : null;
@@ -2858,7 +3077,8 @@ export default {
             }
             if (debugLog) debugLog.push(`d1_local:${localRows.length}`);
           }
-          const merged = [...localRows], seen = new Set(merged.map((r) => r.norm_key));
+          const merged = localRows.filter((r) => !hasBadVariantMeta(r.title, r.artist, r.album, q) && !isJunkTitle(r.title, q, cfg.junkWords, r.artist, r.album));
+          const seen = new Set(merged.map((r) => r.norm_key));
           const needGdFallback = merged.length < 15, needMiguFallback = merged.length < 15;
           const [live, gdMeta, miguLive] = await Promise.all([
             liveSearchSongs(q, 40, page, cfg.junkWords, null, debugLog),
@@ -2875,6 +3095,29 @@ export default {
         };
         if (debugAllowed) return runSearch(0);
         return withEdgeCache(ctx, `/search/${encodeURIComponent(q)}/${page}`, 300, runSearch);
+      }
+      if (path === "/api/lyrics/search") {
+        const q = (url.searchParams.get("q") || "").trim();
+        const page = Math.max(1, Number(url.searchParams.get("page") || 1));
+        const src = (url.searchParams.get("source") || "all").trim().toLowerCase();
+        if (!q) return json({ items: [], hasMore: false });
+        return withEdgeCache(ctx, `/lrc_search/${encodeURIComponent(src)}/${encodeURIComponent(q)}/${page}`, 300, async (ttl) => {
+          const res = await searchLyricsCandidates(q, page, src);
+          return json(res, 200, res.items.length ? { "Cache-Control": `public, max-age=${ttl}` } : { "X-Skip-Cache": "1" });
+        });
+      }
+
+      if (path === "/api/lyrics/get") {
+        const src = (url.searchParams.get("source") || "").trim();
+        const lid = (url.searchParams.get("id") || "").trim();
+        const res = await fetchSpecificLyric(src, lid);
+        if (res.rawLrc) return json(res);
+        const title = (url.searchParams.get("title") || "").trim(), artist = (url.searchParams.get("artist") || "").trim();
+        if (title) {
+          const live = await fetchLiveLyric(src, lid, title, artist, 0, {});
+          return json({ rawLrc: live.lrc || "", translation: live.trans || "", source: live.source || "" });
+        }
+        return json({ rawLrc: "", translation: "" });
       }
 
       if (path === "/api/song") {
@@ -3111,6 +3354,8 @@ export default {
       const tkSeg = encodeURIComponent(cleanAccessToken || "public");
 
       if (path === "/api/mf-plugin.js" || path === "/music-hub.js") {
+        const cfg = await getRuntimeCfg(env);
+        const mergedJunk = [...new Set([...DEFAULT_JUNK_WORDS, ...(cfg.junkWords || [])])];
         const pluginCode = `"use strict";
 const axios = require("axios");
 const BASE = ${JSON.stringify(origin)};
@@ -3118,24 +3363,44 @@ const TOKEN = ${JSON.stringify(cleanAccessToken)};
 const SRC_URL = ${JSON.stringify(origin + "/s/" + tkSeg + "/music-hub.js")};
 const H = TOKEN ? { "X-Access-Token": TOKEN } : {};
 const UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
-const JUNK = ["dj版", "dj舞曲", "伴奏", "喊麦", "铃声", "广场舞", "卡拉ok", "消音版", "片段", "高潮版", "0.8x", "1.2x", "翻唱", "cover", "吉他版", "钢琴版", "弹唱", "纯音乐", "instrumental", "钢琴曲", "演奏版", "轻音乐", "伴奏版"];
+const JUNK = ${JSON.stringify(mergedJunk)};
 const SOFT = ["live", "现场", "演唱会", "翻唱", "cover", "吉他版", "钢琴版", "纯享", "加速", "降调"];
+const BAD_VAR_CHECKS = [
+  [new RegExp("(?:^|[^a-z0-9])dj(?:[^a-z0-9]|$)|dj舞曲|dj热播|dj抖音|dj车载|dj慢摇|dj电音", "i"), ["dj"]],
+  [new RegExp("remix", "i"), ["remix"]],
+  [new RegExp("串烧|慢摇|夜店版|车载版|抖音版|热播版|加快版|加速版|降调版|降速版|升调版|女声版|男声版|烟嗓版|戏腔版|唢呐版|二胡版|古筝版|八音盒|铃声版", "i"), ["串烧","慢摇","夜店","车载","抖音","热播","加速","加快","降调","降速","升调","女声","男声","烟嗓","戏腔","唢呐","二胡","古筝","八音盒","铃声"]],
+  [new RegExp("rework|bootleg|mashup", "i"), ["rework", "bootleg", "mashup"]],
+  [new RegExp("纯音乐|纯钢琴|instrumental|钢琴曲|钢琴演奏|演奏版|器乐版|背景音乐|轻音乐", "i"), ["纯音乐", "钢琴", "instrumental", "器乐", "轻音乐", "bgm"]],
+  [new RegExp("伴奏版|卡拉.?ok", "i"), ["伴奏", "卡拉ok", "karaoke"]],
+  [new RegExp("翻唱|吉他版|弹唱|翻奏", "i"), ["翻唱", "cover", "吉他", "弹唱", "翻奏"]],
+  [new RegExp("(?:^|[^a-z0-9])cover(?:[^a-z0-9]|$)", "i"), ["cover", "翻唱"]]
+];
 
 function normStr(s) {
   return String(s || "").toLowerCase().split("(")[0].split("（")[0].split("[")[0].split("【")[0].replace(new RegExp("\\\\s+", "g"), " ").trim();
 }
-function scoreMatch(cName, cArtist, oTitle, oArtist, cDur, oDur, cAlbum) {
+function hasBadVariant(cName, cArtist, cAlbum, oTitle) {
+  var meta = (String(cName || "") + " " + String(Array.isArray(cArtist) ? cArtist.join(" ") : (cArtist || "")) + " " + String(cAlbum || "")).toLowerCase();
+  var ro = String(oTitle || "").toLowerCase();
+  for (var i = 0; i < JUNK.length; i++) if (meta.indexOf(JUNK[i]) >= 0 && ro.indexOf(JUNK[i]) < 0) return true;
+  for (var k = 0; k < BAD_VAR_CHECKS.length; k++) {
+    var re = BAD_VAR_CHECKS[k][0], kws = BAD_VAR_CHECKS[k][1];
+    if (re.test(meta) && !kws.some(function(w) { return ro.indexOf(w) >= 0; }) && !re.test(ro)) return true;
+  }
+  return false;
+}
+function scoreMatch(cName, cArtist, oTitle, oArtist, cDur, oDur, cAlbum, strict) {
   var raw = String(cName || "").toLowerCase(), ro = String(oTitle || "").toLowerCase();
-  var meta = (raw + " " + String(cAlbum || "")).toLowerCase();
-  if (!raw) return -999;
-  for (var i = 0; i < JUNK.length; i++) if (meta.indexOf(JUNK[i]) >= 0 && ro.indexOf(JUNK[i]) < 0) return -999;
+  if (!raw || hasBadVariant(cName, cArtist, cAlbum, oTitle)) return -999;
   var d = Number(cDur || 0), od = Number(oDur || 0);
   if (od >= 90 && d > 0 && (d <= 65 || d < od * 0.72)) return -999;
+  var oaList = String(oArtist || "").split(new RegExp("[,、&/]|\\\\s+&\\\\s+")).map(normStr).filter(function(x) { return x && x !== "未知歌手"; });
+  var ca = normStr(Array.isArray(cArtist) ? cArtist.join(" ") : cArtist);
+  var artistHit = oaList.length && ca ? oaList.some(function(a) { return ca.indexOf(a) >= 0 || a.indexOf(ca) >= 0; }) : false;
+  if (strict && oaList.length && !artistHit) return -999;
   var sc = 0, t = normStr(cName), ot = normStr(oTitle);
   sc += (t === ot) ? 55 : ((t.indexOf(ot) >= 0 || ot.indexOf(t) >= 0) ? 20 : -45);
-  var oaList = String(oArtist || "").split(new RegExp("[,、&/]")).map(normStr).filter(function(x) { return x && x !== "未知歌手"; });
-  var ca = normStr(Array.isArray(cArtist) ? cArtist.join(" ") : cArtist);
-  if (oaList.length && ca) sc += oaList.some(function(a) { return ca.indexOf(a) >= 0 || a.indexOf(ca) >= 0; }) ? 65 : -120;
+  if (oaList.length && ca) sc += artistHit ? 65 : -120;
   for (var j = 0; j < SOFT.length; j++) if (raw.indexOf(SOFT[j]) >= 0 && ro.indexOf(SOFT[j]) < 0) sc -= 45;
   if (od > 30 && d > 0) { var diff = Math.abs(d - od); sc += (diff <= 5) ? 45 : (diff <= 15 ? 20 : (diff > 35 ? -40 : 0)); }
   return sc;
@@ -3157,22 +3422,42 @@ function raceFirst(tasks) {
 module.exports = {
   platform: "MusicHub·自建云端",
   author: "MusicHub",
-  version: "3.4.0",
+  version: "3.5.0",
   srcUrl: SRC_URL,
   cacheControl: "no-cache",
-  supportedSearchType: ["music", "album", "artist", "sheet"],
+  supportedSearchType: ["music", "album", "artist", "sheet", "lyric"],
   hints: {
     importMusicSheet: ["支持导入网易云、QQ音乐、汽水音乐、酷狗、酷我公开歌单（最高 1000 首）", "支持导入 Music Hub 网页分享链接"],
     importMusicItem: ["支持导入网易云单曲链接"]
   },
 
   async search(query, page, type) {
+    if (type === "lyric") {
+      const { data } = await axios.get(BASE + "/api/lyrics/search", { params: { q: query, page: page }, headers: H, timeout: 10000 });
+      return {
+        isEnd: !data.hasMore,
+        data: (data.items || []).map(function(it) {
+          return {
+            id: "lrc_" + it.lrc_source + "_" + it.lrc_id,
+            title: it.title,
+            artist: it.artist,
+            album: it.album,
+            artwork: it.artwork || undefined,
+            lrc_source: it.lrc_source,
+            lrc_id: it.lrc_id
+          };
+        })
+      };
+    }
     if (type === "album") { const { data } = await axios.get(BASE + "/api/albums", { params: { q: query, page: page }, headers: H, timeout: 10000 }); return { isEnd: !data.hasMore, data: (data.albums || []).map(function(a) { return { id: String(a.id), title: a.title, artist: a.artist, artwork: a.cover, date: a.publishTime }; }) }; }
     if (type === "artist") { const { data } = await axios.get(BASE + "/api/artists", { params: { q: query, page: page }, headers: H, timeout: 10000 }); return { isEnd: !data.hasMore, data: (data.artists || []).map(function(a) { return { id: String(a.id), name: a.name, avatar: a.avatar, worksNum: a.worksNum || 0, description: a.tag || "" }; }) }; }
     if (type === "sheet") { const { data } = await axios.get(BASE + "/api/sheets", { params: { q: query, page: page }, headers: H, timeout: 10000 }); return { isEnd: !data.hasMore, data: (data.sheets || []).map(mapSheet) }; }
     if (type !== "music") return { isEnd: true, data: [] };
     const { data } = await axios.get(BASE + "/api/search", { params: { q: query, page: page }, headers: H, timeout: 10000 });
-    return { isEnd: !data.hasMore, data: (data.songs || []).map(mapSong) };
+    return {
+      isEnd: !data.hasMore,
+      data: (data.songs || []).filter(function(s) { return !hasBadVariant(s.title, s.artist, s.album, query); }).map(mapSong)
+    };
   },
   async getArtistWorks(artistItem, page, type) {
     const { data } = await axios.get(BASE + "/api/artist", { params: { name: artistItem.name, id: artistItem.id || "", page: page }, headers: H, timeout: 10000 });
@@ -3217,9 +3502,9 @@ module.exports = {
 
   async getMediaSource(item, quality) {
     var br = quality === "super" ? "999" : quality === "low" ? "128" : quality === "standard" ? "192" : "320";
-    var dur = Number(item.duration || 0), cleanArtist = String(item.artist || "").split(new RegExp("[,、&/]"))[0].trim();
+    var dur = Number(item.duration || 0), cleanArtist = String(item.artist || "").split(new RegExp("[,、&/]|\\\\s+&\\\\s+"))[0].trim();
     var kw = (normStr(item.title) + " " + cleanArtist).trim(), hdrs = { "User-Agent": UA };
-    var isHardTrack = /[周杰伦林俊杰陈奕迅邓紫棋薛之谦陶喆王力宏]/.test(item.artist || "") || /七里香|一路向北|夜曲|以父之名|可惜没如果|富士山下/.test(item.title || "");
+    var isHardTrack = new RegExp("周杰伦|林俊杰|陈奕迅|邓紫棋|薛之谦|陶喆|王力宏|jay chou|eason|taylor swift", "i").test(item.artist || "") || new RegExp("七里香|一路向北|夜曲|以父之名|可惜没如果|富士山下").test(item.title || "");
     var localTimeout = isHardTrack ? 7000 : 4000;
 
     function decHtml(s) {
@@ -3245,18 +3530,18 @@ module.exports = {
 
     function tryKuwoLocal() {
       return axios.get("https://search.kuwo.cn/r.s", {
-        params: { all: kw, ft: "music", itemset: "web_2013", client: "kt", pn: 0, rn: 8, rformat: "json", encoding: "utf8" },
+        params: { all: kw, ft: "music", itemset: "web_2013", client: "kt", pn: 0, rn: 10, rformat: "json", encoding: "utf8" },
         headers: hdrs, timeout: localTimeout
       }).then(function(r) {
         var blocks = String(r.data || "").split(new RegExp("\\\\}\\\\s*,\\\\s*\\\\{")), rids = [];
         for (var i = 0; i < blocks.length; i++) {
           var rid = (blocks[i].match(new RegExp("MUSIC_(\\\\d+)")) || [])[1]; if (!rid) continue;
           var nm = decHtml((blocks[i].match(new RegExp("['\\"]?NAME['\\"]?\\\\s*:\\\\s*['\\"]([^'\\"]*)['\\"]")) || [])[1] || "");
-          var ar = decHtml((blocks[i].match(new RegExp("['\\"]?ARTIST['\\"]?\\\\s*:\\\\s*['\\"]([^'\\"]*)['\\"]")) || [])[1] || "");
+          var ar = decHtml((blocks[i].match(new RegExp("['\\"]?ARTIST['\\"]?\\\\s*:\\\\s*['\\"]([^'\\"]*)['\\"]")) || [])[1] || "").replace(new RegExp("&", "g"), " / ");
           var al = decHtml((blocks[i].match(new RegExp("['\\"]?ALBUM['\\"]?\\\\s*:\\\\s*['\\"]([^'\\"]*)['\\"]")) || [])[1] || "");
           var d = Number((blocks[i].match(new RegExp("['\\"]?DURATION['\\"]?\\\\s*:\\\\s*['\\"]?(\\\\d+)['\\"]?")) || [])[1] || 0);
-          var sc = scoreMatch(nm, ar, item.title, item.artist, d, dur, al);
-          if (sc >= 30) rids.push({ rid: rid, sc: sc });
+          var sc = scoreMatch(nm, ar, item.title, item.artist, d, dur, al, isHardTrack);
+          if (sc >= (isHardTrack ? 80 : 35)) rids.push({ rid: rid, sc: sc });
         }
         rids.sort(function(a, b) { return b.sc - a.sc; });
         if (!rids.length) return Promise.reject("kw_no_match");
@@ -3267,7 +3552,7 @@ module.exports = {
             .then(function(r2) {
               var txt = String(r2.data || ""), m = txt.match(new RegExp("url=(http[^\\\\s\\\\r\\\\n]+)"));
               var u = m ? m[1] : (r2.data && r2.data.data && r2.data.data.url) || "";
-              if (!u || txt.indexOf("ekey=") >= 0 || u.indexOf("panspace") >= 0) return tryRid(idx + 1);
+              if (!u || txt.indexOf("ekey=") >= 0 || u.indexOf("panspace") >= 0 || u.indexOf("/404") >= 0) return tryRid(idx + 1);
               return verifyBytesIfUnknown(u, 0, { Referer: "https://www.kuwo.cn/" }, 80).catch(function() { return tryRid(idx + 1); });
             }).catch(function() { return tryRid(idx + 1); });
         }
@@ -3281,21 +3566,21 @@ module.exports = {
         if (Array.isArray(arr) && arr.length) {
           var bsc = -100;
           for (var i = 0; i < Math.min(8, arr.length); i++) {
-            var sc = scoreMatch(arr[i].song || arr[i].name, arr[i].singer || arr[i].artist, item.title, item.artist, parseIv(arr[i].interval), dur, arr[i].album || "");
+            var sc = scoreMatch(arr[i].song || arr[i].name, arr[i].singer || arr[i].artist, item.title, item.artist, parseIv(arr[i].interval), dur, arr[i].album || "", isHardTrack);
             if (sc > bsc) { bsc = sc; pickN = i + 1; }
           }
-          if (bsc < 20) return Promise.reject("vk_qq_mismatch");
+          if (bsc < (isHardTrack ? 80 : 20)) return Promise.reject("vk_qq_mismatch");
         }
         return axios.get("https://api.vkeys.cn/v2/music/tencent", { params: { word: kw, n: pickN, quality: 3 }, headers: hdrs, timeout: localTimeout });
       }).then(function(r) {
         var d = r.data && r.data.data; if (!d || !d.url || d.ekey) return Promise.reject("vk_qq_empty");
         var iv = parseIv(d.interval);
         if (dur >= 90 && iv > 0 && (iv <= 65 || iv < dur * 0.72)) return Promise.reject("vk_qq_30s");
-        if (scoreMatch(d.song || item.title, d.singer || item.artist, item.title, item.artist, iv, dur, d.album || "") < 20) return Promise.reject("vk_qq_cover");
+        if (scoreMatch(d.song || item.title, d.singer || item.artist, item.title, item.artist, iv, dur, d.album || "", isHardTrack) < (isHardTrack ? 80 : 20)) return Promise.reject("vk_qq_mismatch2");
         return { url: d.url };
       });
       var ts = [qqP];
-      if (item.ext_source === "netease" && item.ext_id) {
+      if (!isHardTrack && item.ext_source === "netease" && item.ext_id) {
         ts.push(axios.get("https://api.vkeys.cn/v2/music/netease", { params: { id: item.ext_id, quality: 3 }, headers: hdrs, timeout: localTimeout }).then(function(r) {
           var d = r.data && r.data.data; if (!d || !d.url) return Promise.reject("vk_ne_empty");
           return verifyBytesIfUnknown(d.url, 0, {}, 80).then(function(vu) { return { url: vu }; });
@@ -3305,19 +3590,22 @@ module.exports = {
     }
 
     function tryGDLocal(plat) {
-      var pidP = (plat === "netease" && item.ext_source === "netease" && item.ext_id)
+      var pidP = (!isHardTrack && plat === "netease" && item.ext_source === "netease" && item.ext_id)
         ? Promise.resolve(item.ext_id)
         : axios.get("https://music-api.gdstudio.xyz/api.php", { params: { use_xbridge3: "true", types: "search", source: plat, name: kw, count: 6, pages: 1 }, headers: hdrs, timeout: localTimeout }).then(function(r) {
             if (!Array.isArray(r.data) || !r.data.length) return "";
             var best = null, bsc = -100;
-            for (var i = 0; i < r.data.length; i++) { var sc = scoreMatch(r.data[i].name, r.data[i].artist, item.title, item.artist, 0, dur, r.data[i].album || ""); if (sc > bsc) { bsc = sc; best = r.data[i]; } }
-            return (best && bsc >= 20 && best.id) ? String(best.id) : "";
+            for (var i = 0; i < r.data.length; i++) {
+              var sc = scoreMatch(r.data[i].name, r.data[i].artist, item.title, item.artist, Number(r.data[i].duration || 0), dur, r.data[i].album || "", isHardTrack);
+              if (sc > bsc) { bsc = sc; best = r.data[i]; }
+            }
+            return (best && bsc >= (isHardTrack ? 80 : 20) && best.id) ? String(best.id) : "";
           });
       return pidP.then(function(pid) {
         if (!pid) return Promise.reject("no_id");
         return axios.get("https://music-api.gdstudio.xyz/api.php", { params: { use_xbridge3: "true", types: "url", source: plat, id: pid, br: br }, headers: hdrs, timeout: localTimeout });
       }).then(function(r) {
-        var d = r.data; if (!d || !d.url || d.url.indexOf("panspace") >= 0) return Promise.reject("gd_empty");
+        var d = r.data; if (!d || !d.url || d.url.indexOf("panspace") >= 0 || d.url.indexOf("/404") >= 0) return Promise.reject("gd_empty");
         return verifyBytesIfUnknown(d.url, d.size, {}, 64).then(function(u) { return { url: u }; });
       });
     }
@@ -3342,7 +3630,11 @@ module.exports = {
   },
 
   async getLyric(item) {
-    const { data } = await axios.get(BASE + "/api/song", { params: { id: item.id || 0, ext_source: item.ext_source, ext_id: item.ext_id, title: item.title, artist: item.artist }, headers: H, timeout: 8000 });
+    if (item && item.lrc_source && item.lrc_id) {
+      const { data } = await axios.get(BASE + "/api/lyrics/get", { params: { source: item.lrc_source, id: item.lrc_id, title: item.title || "", artist: item.artist || "" }, headers: H, timeout: 8000 });
+      return { rawLrc: (data && data.rawLrc) || "", translation: (data && data.translation) || undefined };
+    }
+    const { data } = await axios.get(BASE + "/api/song", { params: { id: item.id || 0, ext_source: item.ext_source, ext_id: item.ext_id, title: item.title, artist: item.artist, duration: item.duration || 0 }, headers: H, timeout: 8000 });
     return { rawLrc: (data.song && data.song.lyric_lrc) || "", translation: (data.song && data.song.lyric_trans) || undefined };
   },
   async getTopLists() {
@@ -3362,22 +3654,39 @@ module.exports = {
       }
 
       if (path === "/kuwo.js") {
+        const cfg = await getRuntimeCfg(env);
+        const mergedJunk = [...new Set([...DEFAULT_JUNK_WORDS, ...(cfg.junkWords || [])])];
         const kuwoCode = `"use strict";
 const axios = require("axios");
 const SRC_URL = ${JSON.stringify(origin + "/s/" + tkSeg + "/kuwo.js")};
 const UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
-const JUNK = ["dj版", "dj舞曲", "伴奏", "喊麦", "铃声", "广场舞", "卡拉ok", "消音版"];
+const JUNK = ${JSON.stringify(mergedJunk)};
+const EXTRA_RE = [
+  [new RegExp("(?:^|[^a-z0-9])dj(?:[^a-z0-9]|$)|dj舞曲|dj热播|dj抖音|dj车载|dj慢摇|dj电音", "i"), "dj"],
+  [new RegExp("remix", "i"), "remix"],
+  [new RegExp("纯音乐|纯钢琴|instrumental|钢琴曲|演奏版|轻音乐", "i"), "纯音乐"],
+  [new RegExp("翻唱|吉他版|弹唱|翻奏|串烧|慢摇|夜店版|车载版|抖音版|热播版|加快版|加速版|降调版|降速版|女声版|男声版|烟嗓版", "i"), "翻唱"]
+];
+function isBadKw(name, artist, album, query) {
+  var meta = (String(name || "") + " " + String(artist || "") + " " + String(album || "")).toLowerCase();
+  var ql = String(query || "").toLowerCase();
+  if (JUNK.some(function(w) { return meta.indexOf(w) >= 0 && ql.indexOf(w) < 0; })) return true;
+  for (var i = 0; i < EXTRA_RE.length; i++) {
+    if (EXTRA_RE[i][0].test(meta) && ql.indexOf(EXTRA_RE[i][1]) < 0 && !EXTRA_RE[i][0].test(ql)) return true;
+  }
+  return false;
+}
 module.exports = {
   platform: "MusicHub·酷我直连",
   author: "MusicHub",
-  version: "1.1.0",
+  version: "1.2.0",
   srcUrl: SRC_URL,
   cacheControl: "no-cache",
-  supportedSearchType: ["music"],
+  supportedSearchType: ["music", "lyric"],
   async search(query, page, type) {
-    if (type !== "music") return { isEnd: true, data: [] };
+    if (type !== "music" && type !== "lyric") return { isEnd: true, data: [] };
     const { data } = await axios.get("https://search.kuwo.cn/r.s", {
-      params: { all: query, ft: "music", itemset: "web_2013", client: "kt", pn: page - 1, rn: 20, rformat: "json", encoding: "utf8" },
+      params: { all: query, ft: "music", itemset: "web_2013", client: "kt", pn: page - 1, rn: 24, rformat: "json", encoding: "utf8" },
       headers: { "User-Agent": UA }, timeout: 8000
     });
     var blocks = String(data || "").split(new RegExp("\\\\}\\\\s*,\\\\s*\\\\{")), out = [];
@@ -3385,30 +3694,39 @@ module.exports = {
       var rid = (blocks[i].match(new RegExp("MUSIC_(\\\\d+)")) || [])[1];
       var name = (blocks[i].match(new RegExp("['\\"]?NAME['\\"]?\\\\s*:\\\\s*['\\"]([^'\\"]*)['\\"]")) || [])[1] || "";
       if (!rid || !name) continue;
-      var low = name.toLowerCase(), ql = String(query || "").toLowerCase();
-      if (JUNK.some(function(w) { return low.indexOf(w) >= 0 && ql.indexOf(w) < 0; })) continue;
       var artist = ((blocks[i].match(new RegExp("['\\"]?ARTIST['\\"]?\\\\s*:\\\\s*['\\"]([^'\\"]*)['\\"]")) || [])[1] || "未知歌手").replace(new RegExp("&", "g"), " / ");
       var album = (blocks[i].match(new RegExp("['\\"]?ALBUM['\\"]?\\\\s*:\\\\s*['\\"]([^'\\"]*)['\\"]")) || [])[1] || "";
+      if (isBadKw(name, artist, album, query)) continue;
       var dur = Number((blocks[i].match(new RegExp("['\\"]?DURATION['\\"]?\\\\s*:\\\\s*['\\"]?(\\\\d+)['\\"]?")) || [])[1] || 0);
       out.push({ id: rid, title: name, artist: artist, album: album, duration: dur, artwork: "https://artistpicserver.kuwo.cn/pic.web?corp=kuwo&type=rid_pic&pictype=url&size=300&rid=" + rid });
     }
-    return { isEnd: out.length < 15, data: out };
+    return { isEnd: blocks.length < 20, data: out };
   },
   async getMediaSource(item, quality) {
     var brList = quality === "low" ? ["128kmp3"] : (quality === "standard" ? ["192kmp3", "128kmp3"] : ["320kmp3", "192kmp3", "128kmp3"]);
+    var dur = Number(item.duration || 0);
     for (var i = 0; i < brList.length; i++) {
       try {
         const { data } = await axios.get("https://mobi.kuwo.cn/mobi.s", { params: { f: "web", user: 0, source: "kwplayer_ar_8.5.5.0_apk_keluze.apk", type: "convert_url_with_sign", rid: item.id, br: brList[i] }, headers: { "User-Agent": UA, Referer: "https://www.kuwo.cn/" }, timeout: 5500 });
         var txt = String(data || ""), m = txt.match(new RegExp("url=(http[^\\\\s\\\\r\\\\n]+)"));
         var u = m ? m[1] : (data && data.data && data.data.url) || "";
-        if (u && txt.indexOf("ekey=") < 0) return { url: u, headers: { Referer: "https://www.kuwo.cn/", "User-Agent": UA } };
+        if (!u || txt.indexOf("ekey=") >= 0 || u.indexOf("panspace") >= 0 || u.indexOf("/404") >= 0) continue;
+        if (dur >= 90) {
+          try {
+            var hr = await axios.get(u, { headers: { Range: "bytes=0-0", Referer: "https://www.kuwo.cn/", "User-Agent": UA }, timeout: 4000 });
+            var cr = (hr.headers && hr.headers["content-range"]) || "", cm = cr.match(new RegExp("/(\\\\d+)"));
+            var cl = cm ? Number(cm[1]) : Number((hr.headers && hr.headers["content-length"]) || 0);
+            if (cl > 0 && cl < Math.max(320 * 1024, dur * 8 * 1024)) continue;
+          } catch (_) {}
+        }
+        return { url: u, headers: { Referer: "https://www.kuwo.cn/", "User-Agent": UA } };
       } catch (_) {}
     }
     try {
       const { data } = await axios.get("https://wapi.kuwo.cn/api/v1/www/music/playUrl", { params: { mid: item.id, type: "music" }, headers: { "User-Agent": UA, Referer: "https://www.kuwo.cn/" }, timeout: 5500 });
-      if (data && data.data && data.data.url) return { url: data.data.url, headers: { Referer: "https://www.kuwo.cn/", "User-Agent": UA } };
+      if (data && data.data && data.data.url && data.data.url.indexOf("panspace") < 0) return { url: data.data.url, headers: { Referer: "https://www.kuwo.cn/", "User-Agent": UA } };
     } catch (_) {}
-    throw new Error("酷我VIP限制或无直链");
+    throw new Error("酷我VIP限制或无完整直链");
   },
   async getLyric(item) {
     try {
@@ -3430,94 +3748,6 @@ module.exports = {
   }
 };`;
         return new Response(kuwoCode, { headers: { "Content-Type": "application/javascript; charset=utf-8" } });
-      }
-      if (path === "/bili.js") {
-        const biliCode = `"use strict";
-const axios = require("axios");
-const CryptoJS = require("crypto-js");
-const SRC_URL = ${JSON.stringify(origin + "/s/" + tkSeg + "/bili.js")};
-const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-const TAB = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52];
-const NOISE = ["翻唱", "cover", "教学", "吉他", "钢琴", "伴奏", "鬼畜", "dj版", "reaction", "指弹", "弹唱", "二创", "纯音乐", "演奏", "女声版", "男声版", "八音盒", "古筝", "ai翻唱"];
-let authCache = { b3: "", b4: "", img: "", sub: "", ts: 0 };
-function cleanTitle(s) {
-  return String(s || "").replace(new RegExp("<[^>]+>", "g"), "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
-}
-function toSec(d) {
-  var p = String(d || "").split(":").map(Number);
-  return p.length === 2 ? p[0] * 60 + p[1] : (p.length === 3 ? p[0] * 3600 + p[1] * 60 + p[2] : 0);
-}
-async function getAuth() {
-  var now = Date.now();
-  if (authCache.b3 && authCache.img && now - authCache.ts < 1800000) return authCache;
-  const r1 = await axios.get("https://api.bilibili.com/x/frontend/finger/spi", { headers: { "User-Agent": UA, Referer: "https://www.bilibili.com/" }, timeout: 6000 });
-  var s = r1.data?.data || {}, ck = "buvid3=" + (s.b_3 || "") + "; buvid4=" + (s.b_4 || "");
-  const r2 = await axios.get("https://api.bilibili.com/x/web-interface/nav", { headers: { "User-Agent": UA, Referer: "https://www.bilibili.com/", Cookie: ck }, timeout: 6000 });
-  var w = r2.data?.data?.wbi_img || {};
-  authCache = { b3: s.b_3 || "", b4: s.b_4 || "", img: (w.img_url || "").split("/").pop().split(".")[0], sub: (w.sub_url || "").split("/").pop().split(".")[0], ts: now };
-  return authCache;
-}
-function wbiQs(params, img, sub) {
-  var orig = img + sub, key = TAB.map(function(i) { return orig[i] || ""; }).join("").slice(0, 32);
-  var all = Object.assign({}, params, { wts: Math.floor(Date.now() / 1000) });
-  var q = Object.keys(all).sort().map(function(k) { return encodeURIComponent(k) + "=" + encodeURIComponent(String(all[k]).replace(/[!'()*]/g, "")); }).join("&");
-  return q + "&w_rid=" + CryptoJS.MD5(q + key).toString();
-}
-module.exports = {
-  platform: "MusicHub·B站直连",
-  author: "MusicHub",
-  version: "1.3.0",
-  srcUrl: SRC_URL,
-  cacheControl: "no-cache",
-  supportedSearchType: ["music"],
-  async search(query, page, type) {
-    if (type !== "music") return { isEnd: true, data: [] };
-    const auth = await getAuth(), ql = String(query || "").toLowerCase();
-    const qs = wbiQs({ search_type: "video", keyword: query, page: page, page_size: 20 }, auth.img, auth.sub);
-    const { data } = await axios.get("https://api.bilibili.com/x/web-interface/wbi/search/type?" + qs, {
-      headers: { "User-Agent": UA, Referer: "https://www.bilibili.com/", Cookie: "buvid3=" + auth.b3 + "; buvid4=" + auth.b4 }, timeout: 8000
-    });
-    var raw = data?.data?.result || [];
-    var list = raw.filter(function(it) {
-      var d = toSec(it.duration), t = cleanTitle(it.title).toLowerCase();
-      if (d < 30 || d > 900) return false;
-      return !NOISE.some(function(w) { return t.indexOf(w) >= 0 && ql.indexOf(w) < 0; });
-    });
-    return {
-      isEnd: raw.length < 20,
-      data: list.map(function(it) { return { id: it.bvid, bvid: it.bvid, title: cleanTitle(it.title), artist: it.author || "UP主", artwork: it.pic?.startsWith("//") ? "https:" + it.pic : it.pic, duration: toSec(it.duration) }; })
-    };
-  },
-  async getMediaSource(item, quality) {
-    const auth = await getAuth(), bvid = item.bvid || item.id, ck = "buvid3=" + auth.b3 + "; buvid4=" + auth.b4;
-    const pr = await axios.get("https://api.bilibili.com/x/player/pagelist?bvid=" + bvid, { headers: { "User-Agent": UA, Referer: "https://www.bilibili.com/" }, timeout: 6000 });
-    var cid = pr.data?.data?.[0]?.cid; if (!cid) throw new Error("获取 CID 失败");
-    const { data } = await axios.get("https://api.bilibili.com/x/player/playurl?bvid=" + bvid + "&cid=" + cid + "&qn=80&fnval=4048&otype=json", {
-      headers: { "User-Agent": UA, Referer: "https://www.bilibili.com/video/" + bvid, Cookie: ck }, timeout: 8000
-    });
-    var audios = data?.data?.dash?.audio || [];
-    if (audios.length) {
-      audios.sort(function(a, b) { return (b.bandwidth || 0) - (a.bandwidth || 0); });
-      var idx = quality === "low" ? audios.length - 1 : (quality === "standard" ? Math.min(1, audios.length - 1) : 0);
-      var p = audios[idx] || audios[0];
-      return { url: p.baseUrl || p.base_url || p.backupUrl?.[0], headers: { Referer: "https://www.bilibili.com/", "User-Agent": UA }, userAgent: UA };
-    }
-    const mp4 = await axios.get("https://api.bilibili.com/x/player/playurl?bvid=" + bvid + "&cid=" + cid + "&qn=64&fnval=1&otype=json", {
-      headers: { "User-Agent": UA, Referer: "https://www.bilibili.com/video/" + bvid, Cookie: ck }, timeout: 8000
-    });
-    var durl = mp4.data?.data?.durl?.[0]?.url;
-    if (durl) return { url: durl, headers: { Referer: "https://www.bilibili.com/", "User-Agent": UA }, userAgent: UA };
-    throw new Error("未获取到B站音频流");
-  },
-  async getLyric(item) {
-    try {
-      const { data } = await axios.get("https://lrclib.net/api/search", { params: { q: cleanTitle(item.title).split(" ")[0] }, timeout: 4500 });
-      if (Array.isArray(data) && data[0]) return { rawLrc: data[0].syncedLyrics || data[0].plainLyrics || "" };
-    } catch (_) {}
-    return { rawLrc: "" };
-  }
-};`;
-        return new Response(biliCode, { headers: { "Content-Type": "application/javascript; charset=utf-8" } });
       }
 
       if (path === "/msr.js") {
