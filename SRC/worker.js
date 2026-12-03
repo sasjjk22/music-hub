@@ -2848,6 +2848,15 @@ export default {
         }));
         return json({ report });
       }
+      if (path === "/api/sources-status") {
+        const cfg = await getRuntimeCfg(env);
+        const srcMap = new Map((cfg.sources || []).map((s) => [s.id, Number(s.enabled) === 1]));
+        const enabled = {};
+        for (const id of ["msr", "kuwo", "gdstudio", "vkeys", "migu", "kugou", "meting", "bili"]) {
+          enabled[id] = srcMap.has(id) ? srcMap.get(id) : true;
+        }
+        return json({ enabled }, 200, { "Cache-Control": "no-store" });
+      }
 
       if (path === "/api/home") {
         const [dbgRow, isAdm] = await Promise.all([
@@ -3360,6 +3369,13 @@ export default {
       if (path === "/api/mf-plugin.js" || path === "/music-hub.js") {
         const cfg = await getRuntimeCfg(env);
         const mergedJunk = [...new Set([...DEFAULT_JUNK_WORDS, ...(cfg.junkWords || [])])];
+        const srcMap = new Map((cfg.sources || []).map((s) => [s.id, Number(s.enabled) === 1]));
+        const enabledMap = {
+          msr: srcMap.has("msr") ? srcMap.get("msr") : true,
+          kuwo: srcMap.has("kuwo") ? srcMap.get("kuwo") : true,
+          gdstudio: srcMap.has("gdstudio") ? srcMap.get("gdstudio") : true,
+          vkeys: srcMap.has("vkeys") ? srcMap.get("vkeys") : true,
+        };
         const pluginCode = `"use strict";
 const axios = require("axios");
 const BASE = ${JSON.stringify(origin)};
@@ -3367,6 +3383,16 @@ const TOKEN = ${JSON.stringify(cleanAccessToken)};
 const SRC_URL = ${JSON.stringify(origin + "/s/" + tkSeg + "/music-hub.js")};
 const H = TOKEN ? { "X-Access-Token": TOKEN } : {};
 const UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+const ENABLED_DEFAULT = ${JSON.stringify(enabledMap)};
+var enabledCache = { ts: 0, map: ENABLED_DEFAULT };
+function getEnabledSources() {
+  var now = Date.now();
+  if (now - enabledCache.ts < 30000) return Promise.resolve(enabledCache.map);
+  return axios.get(BASE + "/api/sources-status", { headers: H, timeout: 1200 }).then(function(r) {
+    if (r && r.data && r.data.enabled) enabledCache = { ts: Date.now(), map: r.data.enabled };
+    return enabledCache.map;
+  }).catch(function() { return enabledCache.map; });
+}
 const JUNK = ${JSON.stringify(mergedJunk)};
 const SOFT = ["live", "现场", "演唱会", "翻唱", "cover", "吉他版", "钢琴版", "纯享", "加速", "降调"];
 const BAD_VAR_CHECKS = [
@@ -3427,7 +3453,7 @@ function raceFirst(tasks) {
 module.exports = {
   platform: "MusicHub·自建云端",
   author: "MusicHub",
-  version: "3.5.1",
+  version: "3.5.2",
   srcUrl: SRC_URL,
   cacheControl: "no-cache",
   supportedSearchType: ["music", "album", "artist", "sheet", "lyric"],
@@ -3633,8 +3659,15 @@ module.exports = {
     }
 
     if (String(item.artist || "").indexOf("塞壬") >= 0) return await tryCloudFallback(0);
-    var cloudDelay = isHardTrack ? 3000 : 1800;
-    return await raceFirst([tryKuwoLocal(), tryGDLocal("joox"), tryVKeysLocal(), tryGDLocal("netease"), tryCloudFallback(cloudDelay)]);
+    var en = await getEnabledSources();
+    var tasks = [];
+    if (en.kuwo !== false) tasks.push(tryKuwoLocal());
+    if (en.gdstudio !== false) tasks.push(tryGDLocal("joox"));
+    if (en.vkeys !== false) tasks.push(tryVKeysLocal());
+    if (en.gdstudio !== false) tasks.push(tryGDLocal("netease"));
+    var cloudDelay = tasks.length ? (isHardTrack ? 3000 : 1800) : 0;
+    tasks.push(tryCloudFallback(cloudDelay));
+    return await raceFirst(tasks);
   },
 
   async getLyric(item) {
@@ -4149,13 +4182,14 @@ send(EVENT_NAMES.inited, {
       if (path === "/musicfree.json") {
         const cfg = await getRuntimeCfg(env);
         const plugins = [
-          { name: "MusicHub·自建云端", url: `${origin}/s/${tkSeg}/music-hub.js`, version: "3.5.1" },
+          { name: "MusicHub·自建云端", url: `${origin}/s/${tkSeg}/music-hub.js`, version: "3.5.2" },
           { name: "MusicHub·网易聚合", url: `${origin}/s/${tkSeg}/netease.js`, version: "1.0.0" },
           { name: "MusicHub·QQ解析", url: `${origin}/s/${tkSeg}/qq.js`, version: "1.0.0" },
           { name: "MusicHub·咪咕直连", url: `${origin}/s/${tkSeg}/migu.js`, version: "1.0.0" },
-          { name: "MusicHub·酷我直连", url: `${origin}/s/${tkSeg}/kuwo.js`, version: "1.2.0" },
-          { name: "MusicHub·B站直连", url: `${origin}/s/${tkSeg}/bili.js`, version: "1.4.0" },
-          { name: "MusicHub·塞壬直连", url: `${origin}/s/${tkSeg}/msr.js`, version: "1.1.0" },
+          if (isOn("kuwo")) plugins.push({ name: "MusicHub·酷我直连", url: `${origin}/s/${tkSeg}/kuwo.js`, version: "1.2.0" });
+        if (isOn("bili")) plugins.push({ name: "MusicHub·B站直连", url: `${origin}/s/${tkSeg}/bili.js`, version: "1.4.0" });
+        if (isOn("msr")) plugins.push({ name: "MusicHub·塞壬直连", url: `${origin}/s/${tkSeg}/msr.js`, version: "1.1.0" });
+
         ];
         if (cfg.subMode === "fusion" || cfg.subMode === "turbo") {
           plugins.push(
