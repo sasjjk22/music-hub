@@ -70,7 +70,7 @@ const BILI_MIXIN_TAB = [
   44, 52,
 ];
 
-const CACHE_PREFIX = "https://cache.internal/v17";
+const CACHE_PREFIX = "https://cache.internal/v18";
 let runtimeCfgCache = { ts: 0, junkWords: DEFAULT_JUNK_WORDS, sources: [], subMode: "fusion", playerDebug: false, resolveTimeoutMs: 12000, sourceStats: {} };
 let biliAuthCache = { buvid3: "", buvid4: "", imgKey: "", subKey: "", ts: 0 };
 const loginFailMap = new Map();
@@ -597,6 +597,10 @@ function hasUnwantedVariantToken(metaText, queryText = "") {
     [/古筝版/, "古筝"],
     [/八音盒/, "八音盒"],
     [/铃声版/, "铃声"],
+    [/(?:^|[^a-z0-9])mix(?:[^a-z0-9]|$)/i, "mix"],
+    [/咚鼓|电音版|舞曲|蹦迪|劲爆|重低音|3d环绕|环绕版|卡点|慢嗨|鬼步舞|社会摇/, "电音"],
+    [/nightcore|sped\s*up|slowed|reverb/i, "nightcore"],
+    [/(?:^|[^a-z0-9])[01]\.\d{1,2}x(?![a-z0-9])/i, "0.8x"],
   ];
   for (const [re, kw] of checks) {
     if (re.test(m) && !q.includes(kw) && !re.test(q)) return true;
@@ -1328,7 +1332,7 @@ async function raceKuwoAll(song, ids, trace, junkWords = DEFAULT_JUNK_WORDS, tie
   const reqMs = Math.max(cfg.reqMs, reqMsOverride || 0);
   const cleanArtist = splitFirstArtist(song.artist || "");
   const kw = `${normalizeName(song.title)} ${cleanArtist}`.trim();
-  let rids = ids.kuwo && !isStrictSong(song)
+  let rids = (ids.kuwo && Number(ids.kuwo_v || 0) >= 2 && !isStrictSong(song))
     ? [ids.kuwo]
     : (await searchKuwoRids(kw, song, junkWords, reqMs, cfg.maxRids, trace).catch((e) => { pushDebugTrace(trace, `kw:search_failed:${debugMetaText(e.message, 42)}`); return []; }));
   if (!rids.length && cleanArtist && normalizeName(song.title)) {
@@ -1762,7 +1766,7 @@ async function fallbackBilibiliAudio(song, ids, trace, biliBase = "https://api.b
     const base = biliBase.replace(/\/$/, "");
     const auth = await getBiliAuth(base);
     const cookie = `buvid3=${auth?.buvid3 || crypto.randomUUID()}; buvid4=${auth?.buvid4 || ""}`;
-    let bvid = ids.bili || "";
+    let bvid = (ids.bili && Number(ids.bili_v || 0) >= 2) ? ids.bili : "";
     if (!bvid) {
       const cleanArtist = splitFirstArtist(song.artist || "");
       const kw = `${normalizeName(song.title)} ${cleanArtist}`.trim();
@@ -3335,8 +3339,8 @@ export default {
           if (resolved.error) return json(debugAllowed ? resolved : { error: resolved.error, tier: resolved.tier, trace: resolved.trace }, 502);
           if (resolved.kuwoId || resolved.biliId || resolved.miguId) {
             const ids = JSON.parse(song.source_ids_json || "{}"); let changed = false;
-            if (resolved.kuwoId && !ids.kuwo) { ids.kuwo = resolved.kuwoId; changed = true; }
-            if (resolved.biliId && !ids.bili) { ids.bili = resolved.biliId; changed = true; }
+            if (resolved.kuwoId && (String(ids.kuwo || "") !== String(resolved.kuwoId) || Number(ids.kuwo_v || 0) < 2)) { ids.kuwo = resolved.kuwoId; ids.kuwo_v = 2; changed = true; }
+            if (resolved.biliId && (String(ids.bili || "") !== String(resolved.biliId) || Number(ids.bili_v || 0) < 2)) { ids.bili = resolved.biliId; ids.bili_v = 2; changed = true; }
             if (resolved.miguId && String(ids.migu || "") !== String(resolved.miguId)) { ids.migu = String(resolved.miguId); changed = true; }
             if (changed) ctx.waitUntil(env.DB.prepare("UPDATE songs SET source_ids_json = ? WHERE id = ?").bind(JSON.stringify(ids), id).run());
           }
@@ -3369,7 +3373,8 @@ const BAD_VAR_CHECKS = [
   [new RegExp("(?:^|[^a-z0-9])dj(?:[^a-z0-9]|$)|dj舞曲|dj热播|dj抖音|dj车载|dj慢摇|dj电音", "i"), ["dj"]],
   [new RegExp("remix", "i"), ["remix"]],
   [new RegExp("串烧|慢摇|夜店版|车载版|抖音版|热播版|加快版|加速版|降调版|降速版|升调版|女声版|男声版|烟嗓版|戏腔版|唢呐版|二胡版|古筝版|八音盒|铃声版", "i"), ["串烧","慢摇","夜店","车载","抖音","热播","加速","加快","降调","降速","升调","女声","男声","烟嗓","戏腔","唢呐","二胡","古筝","八音盒","铃声"]],
-  [new RegExp("rework|bootleg|mashup", "i"), ["rework", "bootleg", "mashup"]],
+  [new RegExp("rework|bootleg|mashup|nightcore|sped\\\\s*up|slowed", "i"), ["rework", "bootleg", "mashup", "nightcore"]],
+  [new RegExp("(?:^|[^a-z0-9])(?:mix|[01]\\\\.\\\\d{1,2}x)(?:[^a-z0-9]|$)|咚鼓|电音版|舞曲|蹦迪|劲爆|重低音|3d环绕|环绕版|卡点|慢嗨|鬼步舞|社会摇", "i"), ["mix", "电音", "0.8x"]],
   [new RegExp("纯音乐|纯钢琴|instrumental|钢琴曲|钢琴演奏|演奏版|器乐版|背景音乐|轻音乐", "i"), ["纯音乐", "钢琴", "instrumental", "器乐", "轻音乐", "bgm"]],
   [new RegExp("伴奏版|卡拉.?ok", "i"), ["伴奏", "卡拉ok", "karaoke"]],
   [new RegExp("翻唱|吉他版|弹唱|翻奏", "i"), ["翻唱", "cover", "吉他", "弹唱", "翻奏"]],
@@ -3422,7 +3427,7 @@ function raceFirst(tasks) {
 module.exports = {
   platform: "MusicHub·自建云端",
   author: "MusicHub",
-  version: "3.5.0",
+  version: "3.5.1",
   srcUrl: SRC_URL,
   cacheControl: "no-cache",
   supportedSearchType: ["music", "album", "artist", "sheet", "lyric"],
@@ -3582,7 +3587,10 @@ module.exports = {
       var ts = [qqP];
       if (!isHardTrack && item.ext_source === "netease" && item.ext_id) {
         ts.push(axios.get("https://api.vkeys.cn/v2/music/netease", { params: { id: item.ext_id, quality: 3 }, headers: hdrs, timeout: localTimeout }).then(function(r) {
-          var d = r.data && r.data.data; if (!d || !d.url) return Promise.reject("vk_ne_empty");
+          var d = r.data && r.data.data; if (!d || !d.url || d.ekey) return Promise.reject("vk_ne_empty");
+          var iv = parseIv(d.interval);
+          if (dur >= 90 && iv > 0 && (iv <= 65 || iv < dur * 0.72)) return Promise.reject("vk_ne_30s");
+          if (scoreMatch(d.song || item.title, d.singer || item.artist, item.title, item.artist, iv, dur, d.album || "", isHardTrack) < 20) return Promise.reject("vk_ne_mismatch");
           return verifyBytesIfUnknown(d.url, 0, {}, 80).then(function(vu) { return { url: vu }; });
         }));
       }
