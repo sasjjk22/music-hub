@@ -1673,12 +1673,10 @@ function playQueueIdx(idx, fromAutoNext) {
     addCandidate(seq, hitCache);
   } else {
     var isMsr = String(s.artist || "").indexOf("塞壬") >= 0 || s.ext_source === "msr";
-    var isHard = isStrictSongLocal(s);
-    // 2. 塞壬/高难/无网易ID：直接走云端(国内1.5s->国际)；普通网易歌：先本地1次GD直取，1.5s没成转云端国际
-    if (!isMsr && !isHard && s.ext_source === "netease" && s.ext_id && fetchDirectGdCn(s, seq)) {
+    if (!isMsr && s.ext_source === "netease" && s.ext_id && fetchDirectGdCn(s, seq)) {
       fetchCloudPlay(s, seq, false, "");
     } else {
-      fetchCloudPlay(s, seq, true, isMsr ? "塞壬官方直连" : (isHard ? "高难版权曲直接走云端接力" : "云端 1.5s 国内->国际接力"));
+      fetchCloudPlay(s, seq, true, isMsr ? "塞壬官方直连" : "云端 1.5s 国内->国际接力");
     }
   }
 
