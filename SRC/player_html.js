@@ -535,7 +535,7 @@ function isStrictSongLocal(s) {
   return HARD_ARTIST_W.some(function(x){ return a.indexOf(x.toLowerCase()) >= 0; }) || HARD_TRACK_W.some(function(x){ return t.indexOf(x.toLowerCase()) >= 0; });
 }
 function badVariantLocal(name, artist, album) {
-  return /(伴奏版|卡拉.?ok|翻唱|(?:^|[^a-z0-9])cover(?:[^a-z0-9]|$)|吉他弹唱|弹唱版|翻奏|dj版)/i.test(decodeHtmlLocal([name, Array.isArray(artist) ? artist.join(" ") : artist, album].join(" ")));
+  return /(纯音乐|纯钢琴|instrumental|钢琴曲|钢琴演奏|演奏版|器乐版|背景音乐|轻音乐|伴奏版|卡拉.?ok|翻唱|cover|吉他版|弹唱|翻奏|dj版)/i.test(decodeHtmlLocal([name, Array.isArray(artist) ? artist.join(" ") : artist, album].join(" ")));
 }
 function artistMatchesLocal(candidate, expected) {
   var c = normStrLocal(decodeHtmlLocal(Array.isArray(candidate) ? candidate.join(" ") : candidate));
@@ -1467,46 +1467,23 @@ function addNext(i) {
   toast("已添加到下一首播放");
 }
 
-// -------- 播放与 GD 双线接力（1.5s国内->国际满血 + 15分钟省额度缓存） --------
-var gdCoolUntil = 0, gdCallTimes = [];
-
-function getPlayCache(nk) {
-  try {
-    var raw = sessionStorage.getItem("mh_pc_" + nk);
-    if (!raw) return null;
-    var obj = JSON.parse(raw);
-    if (obj && obj.exp > Date.now() && obj.url) return obj;
-  } catch {}
-  return null;
-}
-function savePlayCache(nk, cand) {
-  if (!nk || !cand || !cand.url || cand.isTrial) return;
-  try {
-    sessionStorage.setItem("mh_pc_" + nk, JSON.stringify({
-      label: cand.label, url: cand.url, rawUrl: cand.rawUrl || cand.url,
-      proxyUrl: cand.proxyUrl || "", proxied: Boolean(cand.proxied),
-      rawSrc: cand.rawSrc || "", cloudSource: cand.cloudSource || "",
-      exp: Date.now() + 840000
-    }));
-  } catch {}
-}
-
+// -------- 播放与多源竞速 + 调试追踪 --------
 function renderSrcBar() {
   var bar = document.getElementById("srcBar");
-  if (!candidates.length) { bar.innerHTML = '<span style="font-size:11px;color:var(--muted);">正在探测音源（国内 1.5s 优先）...</span>'; return; }
-  var moreBtn = (allCloudSeq !== playSeq) ? '<button class="src-item" onclick="manualFetchAllSources()">切国际满血</button>' : "";
+  if (!candidates.length) { bar.innerHTML = '<span style="font-size:11px;color:var(--muted);">正在并发探测全网正式音源...</span>'; return; }
+  var moreBtn = (allCloudSeq !== playSeq) ? '<button class="src-item" onclick="manualFetchAllSources()">+ 探测更多源</button>' : "";
   bar.innerHTML = candidates.map(function(c, i) {
     var cls = i === curCandIdx ? "src-item cur" : (c.isTrial ? "src-item warn" : "src-item ok");
     return '<button class="' + cls + '" onclick="pickCandidate(' + i + ',true)">' + esc(c.label) + '</button>';
   }).join("") + moreBtn;
 }
-
 function addCandidate(seq, cand) {
   if (seq !== playSeq || !cand || !cand.url) return;
   if (!cand.rawUrl) cand.rawUrl = cand.url;
   if (location.protocol === "https:" && cand.url.indexOf("http://") === 0) {
     cand.url = "/api/stream?u=" + encodeURIComponent(cand.rawUrl) + "&src=" + encodeURIComponent(cand.rawSrc || cand.label || "") + "&token=" + encodeURIComponent(TOKEN);
     cand.proxied = true;
+    if (isDebugActive()) dbgLogPlay("warn", "HTTPS代理", cand.label + " 返回 http:// 链，已自动转走 /api/stream", cand.rawUrl);
   }
   for (var i = 0; i < candidates.length; i++) { if (candidates[i].url === cand.url || candidates[i].rawUrl === cand.rawUrl) return; }
   candidates.push(cand);
@@ -1514,7 +1491,6 @@ function addCandidate(seq, cand) {
   if (curCandIdx < 0 || (curCand && curCand.isTrial && !cand.isTrial)) pickCandidate(idx, false);
   else renderSrcBar();
 }
-
 function pickCandidate(i, manual) {
   var c = candidates[i]; if (!c) return;
   curCandIdx = i; renderSrcBar();
@@ -1529,47 +1505,94 @@ function pickCandidate(i, manual) {
   }
 }
 
-function fetchDirectGdCn(s, seq) {
-  var now = Date.now();
-  if (gdCoolUntil > now) {
-    if (isDebugActive()) dbgLogPlay("warn", "GD直连", "429/503冷却中，直接交由云端国际版", "");
-    return false;
-  }
-  gdCallTimes = gdCallTimes.filter(function(t) { return now - t < 60000; });
-  if (gdCallTimes.length >= 8) {
-    if (isDebugActive()) dbgLogPlay("warn", "GD直连", "本地每分钟防超额保护，转云端接力", "");
-    return false;
-  }
-  gdCallTimes.push(now);
+function parseIvLocal(str) {
+  var s = String(str || "");
+  if (!s) return 0;
+  var m = s.match(/(?:(\\d+)\\s*分)?\\s*(\\d+)\\s*秒/);
+  if (m) return Number(m[1] || 0) * 60 + Number(m[2] || 0);
+  var p = s.split(":").map(Number);
+  return p.length === 2 ? p[0] * 60 + p[1] : 0;
+}
 
-  var t0 = Date.now();
-  var uUrl = "https://music-api.gdstudio.xyz/api.php?use_xbridge3=true&types=url&source=netease&id=" + encodeURIComponent(s.ext_id) + "&br=320";
-  var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  var timer = controller ? setTimeout(function(){ controller.abort(); }, 1450) : null;
-  fetch(uUrl, controller ? { signal: controller.signal } : {})
-    .finally(function(){ if (timer) clearTimeout(timer); })
-    .then(function(r) {
-      if (r.status === 429 || r.status === 503) { gdCoolUntil = Date.now() + 20000; throw new Error("限流 HTTP " + r.status); }
-      if (!r.ok) throw new Error("HTTP " + r.status);
-      return r.json();
-    })
-    .then(function(d) {
-      if (seq !== playSeq) return;
-      if (!d || !d.url || d.url.indexOf("panspace.kuwo.cn") >= 0 || d.url.indexOf("/404") >= 0) throw new Error("无直链");
-      if (d.size) {
-        var sz = Number(d.size);
-        if ((s.duration >= 90 && sz < Math.max(1050, s.duration * 6)) || (!s.duration && sz < 900)) throw new Error("30秒试听拦截(" + sz + "KB)");
-      }
-      if (isDebugActive()) dbgLogPlay("ok", "GD国内直连", "命中 " + (d.br || "?") + "k (" + (Date.now() - t0) + "ms)", uUrl);
-      addCandidate(seq, { label: "GD国内(" + (d.br || "320") + "k)", url: d.url, rawSrc: "netease", isTrial: false });
-    })
-    .catch(function(err) {
-      if (seq === playSeq && isDebugActive()) {
-        var msg = (err && err.name === "AbortError") ? "1.5s超时转国际" : ((err && err.message) || String(err));
-        dbgLogPlay("warn", "GD国内直连", msg + " (" + (Date.now() - t0) + "ms)", uUrl);
-      }
-    });
-  return true;
+function fetchDirectGD(s, plat, label, seq) {
+  var cleanArtist = (s.artist || "").split(/[/,、]|\\s+&\\s+/)[0].trim();
+  var kw = (normStrLocal(s.title) + " " + cleanArtist).trim();
+  var base = "https://music-api.gdstudio.xyz/api.php?use_xbridge3=true&types=";
+  var reqTimeout = 12000;
+  var t0 = Date.now(), searchUrl = base + "search&source=" + plat + "&name=" + encodeURIComponent(kw) + "&count=6&pages=1";
+  function directFetch(url) {
+    var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = controller ? setTimeout(function(){ controller.abort(); }, reqTimeout) : null;
+    return fetch(url, controller ? { signal: controller.signal } : {}).finally(function(){ if (timer) clearTimeout(timer); });
+  }
+  var strictIdentity = isStrictSongLocal(s);
+  var p = (!strictIdentity && plat === "netease" && s.ext_source === "netease" && s.ext_id)
+    ? Promise.resolve(s.ext_id)
+    : directFetch(searchUrl)
+        .then(function(r) { if (!r.ok) throw new Error("搜索 HTTP " + r.status); if (!(r.headers.get("content-type") || "").toLowerCase().includes("json")) throw new Error("搜索非JSON响应"); return r.json(); })
+        .then(function(arr) {
+          if (!Array.isArray(arr) || !arr.length) throw new Error("搜索无结果");
+          var best = null, bsc = -100;
+          for (var i = 0; i < arr.length; i++) {
+            var sc = scoreMatchLocal(arr[i].name, arr[i].artist, s.title, s.artist, Number(arr[i].duration || 0), s.duration, arr[i].album || "", strictIdentity);
+            if (sc > bsc) { bsc = sc; best = arr[i]; }
+          }
+          if (!best || bsc < (strictIdentity ? 80 : 20) || !best.id) throw new Error("候选评分淘汰(最高=" + bsc + ")");
+          return String(best.id);
+        });
+
+  p.then(function(pid) {
+    if (!pid || seq !== playSeq) return;
+    var uUrl = base + "url&source=" + plat + "&id=" + encodeURIComponent(pid) + "&br=320";
+    return directFetch(uUrl)
+      .then(function(r) { if (!r.ok) throw new Error("取链 HTTP " + r.status); if (!(r.headers.get("content-type") || "").toLowerCase().includes("json")) throw new Error("取链非JSON响应"); return r.json(); })
+      .then(function(d) {
+        if (seq !== playSeq) return;
+        if (!d || !d.url || d.url.indexOf("panspace.kuwo.cn") >= 0 || d.url.indexOf("/404") >= 0) throw new Error("无效播放 URL");
+        if (d.size && s.duration >= 90 && Number(d.size) < Math.max(320, s.duration * 2.8)) throw new Error("体积过小(" + d.size + "KB)");
+        if (isDebugActive()) dbgLogPlay("ok", "直连:" + label, "命中 " + (d.br || "?") + "k (" + (Date.now() - t0) + "ms)", uUrl + "\\n-> " + d.url);
+        addCandidate(seq, { label: label + (d.br ? "(" + d.br + "k)" : ""), url: d.url, rawSrc: plat, isTrial: false });
+      });
+  }).catch(function(err) {
+    if (seq === playSeq && isDebugActive()) {
+      var msg = (err && err.name === "AbortError") ? ("超时(" + reqTimeout + "ms)") : ((err && err.message) || String(err));
+      dbgLogPlay("err", "直连:" + label, "失败: " + msg + " (" + (Date.now() - t0) + "ms)", searchUrl);
+    }
+  });
+}
+
+function fetchDirectVKeys(s, seq) {
+  var cleanArtist = (s.artist || "").split(/[/,、]|\\s+&\\s+/)[0].trim();
+  var kw = (normStrLocal(s.title) + " " + cleanArtist).trim();
+  var strict = isStrictSongLocal(s);
+  var timeoutMs = strict ? 6800 : 4200;
+  ["https://api.vkeys.cn/v2/music", "https://luoyue-api-cf.vincentzyu233.cn/v2/music"].forEach(function(base, idx) {
+    var tag = idx === 0 ? "QQ(直连)" : "落月(直连)", t0 = Date.now();
+    var reqUrl = base + "/tencent?word=" + encodeURIComponent(kw) + "&n=1&quality=3";
+    var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = controller ? setTimeout(function(){ controller.abort(); }, timeoutMs) : null;
+    fetch(reqUrl, controller ? { signal: controller.signal } : {})
+      .finally(function(){ if (timer) clearTimeout(timer); })
+      .then(function(r) { if (!r.ok) throw new Error("HTTP " + r.status); if (!(r.headers.get("content-type") || "").toLowerCase().includes("json")) throw new Error("非JSON响应"); return r.json(); })
+      .then(function(res) {
+        if (seq !== playSeq) return;
+        var d = res && res.data;
+        if (!d || !d.url || d.ekey || d.url.indexOf("panspace.kuwo.cn") >= 0 || d.url.indexOf("/404") >= 0) throw new Error(d && d.ekey ? "含ekey加密" : "无播放URL");
+        var vkDur = parseIvLocal(d.interval);
+        if (s.duration >= 90 && vkDur > 0 && (vkDur <= 65 || vkDur < s.duration * 0.72)) throw new Error("试听/短版拦截(" + vkDur + "s)");
+        var cTitle = strict ? String(d.song || "") : (d.song || s.title);
+        var cArtist = strict ? String(d.singer || "") : (d.singer || s.artist);
+        var sc = scoreMatchLocal(cTitle, cArtist, s.title, s.artist, vkDur, s.duration, d.album || "", strict);
+        if (sc < (strict ? 80 : 15)) throw new Error("候选不匹配(score=" + sc + ")");
+        if (isDebugActive()) dbgLogPlay("ok", "直连:" + tag, "命中 (" + (Date.now() - t0) + "ms)", reqUrl + "\\n-> " + d.url);
+        addCandidate(seq, { label: tag, url: d.url, rawSrc: "qq", isTrial: false });
+      }).catch(function(err) {
+        if (seq === playSeq && isDebugActive()) {
+          var msg = (err && err.name === "AbortError") ? ("超时(" + timeoutMs + "ms)") : ((err && err.message) || String(err));
+          dbgLogPlay("err", "直连:" + tag, "失败: " + msg + " (" + (Date.now() - t0) + "ms)", reqUrl);
+        }
+      });
+  });
 }
 
 function recordHistory(s) {
@@ -1580,114 +1603,180 @@ function recordHistory(s) {
   localStorage.setItem("mh_history_v1", JSON.stringify(playHistory));
 }
 
-function fetchCloudPlay(s, seq, immediate, reason, preferMode) {
+function fetchCloudPlay(s, seq, immediate, reason) {
   if (!immediate) {
+    var waitMs = isStrictSongLocal(s) ? 2400 : 1500;
     setTimeout(function() {
       if (seq !== playSeq || cloudStarted) return;
       if (candidates.some(function(c) { return !c.isTrial; })) return;
-      fetchCloudPlay(s, seq, true, "1.5s国内未出完整版，启动云端国际接力", "intl");
-    }, 1500);
+      fetchCloudPlay(s, seq, true, "等待 " + waitMs + "ms 本地无有效完整源");
+    }, waitMs);
     return;
   }
   if (cloudStarted) return;
   cloudStarted = true;
   var t0 = Date.now(), dbgOn = isDebugActive();
   var qUrl = "/api/play?id=" + (s.id || 0) + "&q=high&ext_source=" + encodeURIComponent(s.ext_source || "") + "&ext_id=" + encodeURIComponent(s.ext_id || "") + "&title=" + encodeURIComponent(s.title || "") + "&artist=" + encodeURIComponent(s.artist || "") + "&album=" + encodeURIComponent(s.album || "") + "&cover=" + encodeURIComponent(s.cover || "") + "&duration=" + (s.duration || 0);
-  if (preferMode) qUrl += "&prefer=" + encodeURIComponent(preferMode);
   if (cloudSkips.length) qUrl += "&skip=" + encodeURIComponent(cloudSkips.join(",")) + "&force=1";
-  if (dbgOn) { qUrl += "&debug=1"; dbgLogPlay("info", "云端解析", (reason || "触发 /api/play"), qUrl); }
+  if (dbgOn) { qUrl += "&debug=1"; dbgLogPlay("info", "云端兜底", (reason || "触发 /api/play 请求"), qUrl); }
   api(qUrl).then(function(res) {
     if (seq !== playSeq) return;
     cloudDone = true;
     if (res.songId) s.id = res.songId;
-    if (dbgOn && res.trace) dbgLogPlay(res.error ? "err" : "ok", "云端Trace", "T" + (res.tier || "?") + " (" + (Date.now() - t0) + "ms)", res.trace.join(" | "));
+    if (dbgOn && Array.isArray(res.debugSources)) {
+      res.debugSources.forEach(function(ds) {
+        var lv = ds.status === "hit" ? "ok" : (ds.status === "disabled" ? "warn" : "err");
+        var detail = (ds.route ? ("path: " + ds.route + "\\n") : "") + ((ds.trace || []).join("\\n"));
+        dbgLogPlay(lv, "云端:" + ds.source, ds.status + " (" + (ds.ms || 0) + "ms)" + (ds.detail ? " · " + ds.detail : "") + (ds.error ? " · " + ds.error : ""), detail);
+      });
+    } else if (dbgOn && res.trace) {
+      dbgLogPlay(res.error ? "err" : "ok", "云端Trace", "T" + (res.tier || "?") + " (" + (Date.now() - t0) + "ms)", res.trace.join(" | "));
+    }
     if (res.error && String(res.error).indexOf("屏蔽") >= 0) {
-      candidates = []; curCandIdx = -1; renderSrcBar(); audio.pause(); audio.removeAttribute("src"); audio.load(); setPlayIcon(false);
-      document.getElementById("dArtist").textContent = s.artist + " · " + res.error; toast(res.error); return;
+      candidates = []; curCandIdx = -1; renderSrcBar();
+      audio.pause(); audio.removeAttribute("src"); audio.load(); setPlayIcon(false);
+      document.getElementById("dArtist").textContent = s.artist + " · " + res.error;
+      toast(res.error);
+      return;
     }
     if (!res.error && res.url) {
-      var cand = { label: "云端(" + (res.source || "ok") + ")", url: res.needProxy ? res.proxyUrl : res.url, rawUrl: res.url, proxyUrl: res.proxyUrl || "", proxied: Boolean(res.needProxy), rawSrc: res.source || "", isTrial: false, cloudSource: res.source || "" };
-      savePlayCache(s.norm_key, cand);
-      addCandidate(seq, cand);
+      addCandidate(seq, { label: "云端(" + (res.source || "ok") + ")", url: res.needProxy ? res.proxyUrl : res.url, rawUrl: res.url, proxyUrl: res.proxyUrl || "", proxied: Boolean(res.needProxy), rawSrc: res.source || "", isTrial: false, cloudSource: res.source || "" });
     } else if (!candidates.length) {
-      document.getElementById("srcBar").innerHTML = '<span style="font-size:11px;color:var(--warn);">暂未匹配到完整源 (' + esc((res.trace || []).join(" | ")) + ')</span> <button class="src-item" onclick="manualFetchAllSources()">切国际重试</button>';
+      document.getElementById("srcBar").innerHTML = '<span style="font-size:11px;color:var(--warn);">暂未匹配到完整源 (' + esc((res.trace || []).join(" | ")) + ')</span> <button class="src-item" onclick="manualFetchAllSources()">重试全源</button>';
       document.getElementById("dArtist").textContent = s.artist + " · 暂无可用完整源";
       setPlayIcon(false);
       if (curIsAutoNext && playQueue.length > 1 && autoPlaySkipCount < 3) {
-        autoPlaySkipCount++; toast("暂无可用源，自动下一首");
+        autoPlaySkipCount++;
+        toast("当前歌曲暂无可用源，自动跳过下一首");
         setTimeout(function() { if (seq === playSeq) nextSong(true); }, 1000);
       }
+    } else if (candidates.every(function(x) { return x.isTrial; }) && candidates[0]) {
+      pickCandidate(0, true);
+      toast("该曲暂无完整版，已播放可用短版/试听");
     }
   }).catch(function(err) {
     cloudDone = true;
-    if (seq === playSeq && dbgOn) dbgLogPlay("err", "云端解析", "异常 (" + (Date.now() - t0) + "ms)", (err && err.message) || String(err));
+    if (seq === playSeq && dbgOn) dbgLogPlay("err", "云端兜底", "请求异常 (" + (Date.now() - t0) + "ms)", (err && err.message) || String(err));
+    if (seq === playSeq && !candidates.length) {
+      document.getElementById("srcBar").innerHTML = '<span style="font-size:11px;color:var(--warn);">云端请求异常</span> <button class="src-item" onclick="manualFetchAllSources()">重试全源</button>';
+    }
   });
 }
 
 function manualFetchAllSources() {
   if (!curSong) return;
-  allCloudSeq = playSeq;
-  cloudStarted = false; cloudDone = false;
-  toast("正在强制切换 GD 国际满血版...", 3500);
-  fetchCloudPlay(curSong, playSeq, true, "用户手动切国际满血版", "intl");
+  toast("正在探测其余可用云端源...", 3500);
+  fetchAllCloudSources(curSong, playSeq);
+}
+function fetchAllCloudSources(s, seq) {
+  if (!s || seq !== playSeq || allCloudSeq === seq) return;
+  allCloudSeq = seq;
+  renderSrcBar();
+  var dbgOn = isDebugActive(), doneSkips = [];
+  for (var k = 0; k < candidates.length; k++) {
+    if (candidates[k].cloudSource && !candidates[k].isTrial) {
+      var sid = mapCloudSkipId(candidates[k].cloudSource);
+      if (sid && doneSkips.indexOf(sid) < 0) doneSkips.push(sid);
+    }
+  }
+  var qUrl = "/api/play?id=" + (s.id || 0) + "&q=high&all=1&ext_source=" + encodeURIComponent(s.ext_source || "") + "&ext_id=" + encodeURIComponent(s.ext_id || "") + "&title=" + encodeURIComponent(s.title || "") + "&artist=" + encodeURIComponent(s.artist || "") + "&album=" + encodeURIComponent(s.album || "") + "&cover=" + encodeURIComponent(s.cover || "") + "&duration=" + (s.duration || 0) + (doneSkips.length ? "&skip=" + encodeURIComponent(doneSkips.join(",")) : "") + (dbgOn ? "&debug=1" : "");
+  api(qUrl).then(function(res) {
+    if (seq !== playSeq || !res) return;
+    if (res.songId) s.id = res.songId;
+    if (dbgOn && Array.isArray(res.debugSources)) {
+      res.debugSources.forEach(function(ds) {
+        var lv = ds.status === "hit" ? "ok" : (ds.status === "disabled" ? "warn" : "err");
+        dbgLogPlay(lv, "全源:" + ds.source, ds.status + " (" + (ds.ms || 0) + "ms)" + (ds.detail ? " · " + ds.detail : "") + (ds.error ? " · " + ds.error : ""), (ds.trace || []).join("\\n"));
+      });
+    }
+    var list = res.sources || [];
+    for (var i = 0; i < list.length; i++) {
+      var it = list[i];
+      addCandidate(seq, {
+        label: "云端(" + it.source + ")",
+        url: it.needProxy ? it.proxyUrl : it.url,
+        rawUrl: it.url,
+        proxyUrl: it.proxyUrl || "",
+        proxied: Boolean(it.needProxy),
+        rawSrc: it.source,
+        isTrial: false,
+        cloudSource: it.source
+      });
+    }
+    renderSrcBar();
+    toast(list.length ? ("已补充 " + list.length + " 个云端备用源") : "未发现更多云端备用源");
+  }).catch(function(){ renderSrcBar(); });
 }
 
 function resetProgressUi() {
-  document.getElementById("curT").textContent = "0:00"; document.getElementById("mCurT").textContent = "0:00";
+  document.getElementById("curT").textContent = "0:00";
+  document.getElementById("mCurT").textContent = "0:00";
   document.getElementById("durT").textContent = (curSong && curSong.duration) ? fmt(curSong.duration) : "0:00";
   document.getElementById("mDurT").textContent = (curSong && curSong.duration) ? fmt(curSong.duration) : "0:00";
-  document.getElementById("seek").value = 0; document.getElementById("mSeek").value = 0;
-  var mf = document.getElementById("dockMiniFill"); if (mf) mf.style.width = "0%";
-  var lb = document.getElementById("lrcBox"); if (lb) lb.scrollTop = 0;
+  document.getElementById("seek").value = 0;
+  document.getElementById("mSeek").value = 0;
+  var mf = document.getElementById("dockMiniFill");
+  if (mf) mf.style.width = "0%";
+  var lb = document.getElementById("lrcBox");
+  if (lb) lb.scrollTop = 0;
 }
 
 function playQueueIdx(idx, fromAutoNext) {
   if (idx < 0 || idx >= playQueue.length) return;
-  curIsAutoNext = Boolean(fromAutoNext); if (!curIsAutoNext) autoPlaySkipCount = 0;
-  curIdx = idx; var s = playQueue[idx]; curSong = s; curLrcRaw = ""; curLrcSource = "";
+  curIsAutoNext = Boolean(fromAutoNext);
+  if (!curIsAutoNext) autoPlaySkipCount = 0;
+  curIdx = idx; var s = playQueue[idx]; curSong = s;
+  curLrcRaw = ""; curLrcSource = "";
   playSeq++; var seq = playSeq; candidates = []; curCandIdx = -1; autoWaitMeta = false; cloudDone = false; cloudStarted = false; allCloudSeq = 0;
-  audio.loop = false; audio.pause(); resetProgressUi(); setPlayIcon(false);
+  audio.loop = false;
+  audio.pause();
+  resetProgressUi();
+  setPlayIcon(false);
 
   dbgPlayLogs = [];
-  dbgPlayHeader = "歌曲: " + s.title + " - " + s.artist + " | id=" + (s.id || 0) + " | ext=" + (s.ext_source || "-") + ":" + (s.ext_id || "-");
+  dbgPlayHeader = "歌曲: " + s.title + " - " + s.artist + " | id=" + (s.id || 0) + " | norm_key=" + (s.norm_key || "") + " | ext=" + (s.ext_source || "-") + ":" + (s.ext_id || "-") + " | 预期时长=" + (s.duration || 0) + "s";
   if (isDebugActive()) dbgLogPlay("info", "开始点播", s.title + " - " + s.artist, "");
 
   recordHistory(s); updateDislikeBtn();
   if (radioMode && idx >= playQueue.length - 2) fetchRadioBatch(radioMode, true);
 
   document.getElementById("dTitle").textContent = s.title;
-  document.getElementById("dArtist").textContent = s.artist + " · 匹配中...";
+  document.getElementById("dArtist").textContent = s.artist + " · 本地多源匹配中...";
   document.getElementById("sTitle").textContent = s.title;
   document.getElementById("sArtist").textContent = s.artist;
   var bigCov = thumb(s.cover, 400);
-  document.getElementById("sCov").src = bigCov; document.getElementById("dCov").src = thumb(s.cover, 120);
+  document.getElementById("sCov").src = bigCov;
+  document.getElementById("dCov").src = thumb(s.cover, 120);
   document.getElementById("stageBlur").style.backgroundImage = s.cover ? ('url("' + bigCov.replace(/"/g, '\\\\"') + '")') : "none";
   updateFavBtn(); renderSrcBar(); syncActiveRowHighlight();
 
-  cloudSkips = []; cloudRetries = 0;
+  fetchDirectVKeys(s, seq);
+  fetchDirectGD(s, "joox", "JOOX(直连)", seq);
+  fetchDirectGD(s, "netease", "网易(直连)", seq);
 
-  // 1. 命中 15 分钟本地缓存直接 0 请求秒播！
-  var hitCache = getPlayCache(s.norm_key);
-  if (hitCache) {
-    if (isDebugActive()) dbgLogPlay("ok", "本地缓存", "命中 15 分钟直链缓存，0 次外部请求", hitCache.label);
-    addCandidate(seq, hitCache);
-  } else {
-    var isMsr = String(s.artist || "").indexOf("塞壬") >= 0 || s.ext_source === "msr";
-    if (!isMsr && s.ext_source === "netease" && s.ext_id && fetchDirectGdCn(s, seq)) {
-      fetchCloudPlay(s, seq, false, "");
-    } else {
-      fetchCloudPlay(s, seq, true, isMsr ? "塞壬官方直连" : "云端 1.5s 国内->国际接力");
-    }
-  }
+  cloudSkips = []; cloudRetries = 0;
+  fetchCloudPlay(s, seq, false, "");
 
   api("/api/song?id=" + (s.id || 0) + "&ext_source=" + encodeURIComponent(s.ext_source || "") + "&ext_id=" + encodeURIComponent(s.ext_id || "") + "&title=" + encodeURIComponent(s.title || "") + "&artist=" + encodeURIComponent(s.artist || "") + "&album=" + encodeURIComponent(s.album || "") + "&cover=" + encodeURIComponent(s.cover || "") + "&duration=" + (s.duration || 0)).then(function(d) {
     if (seq === playSeq && d && d.song) {
       if (d.song.id && !s.id) s.id = d.song.id;
       if (d.song.is_blocked || d.song.lyric_source === "song_blocked") {
-        candidates = []; curCandIdx = -1; renderSrcBar(); audio.pause(); audio.removeAttribute("src"); audio.load(); setPlayIcon(false);
-        document.getElementById("dArtist").textContent = s.artist + " · 该歌曲已被屏蔽"; toast("该歌曲已被屏蔽"); return;
+        candidates = []; curCandIdx = -1; renderSrcBar();
+        audio.pause(); audio.removeAttribute("src"); audio.load(); setPlayIcon(false);
+        document.getElementById("dArtist").textContent = s.artist + " · 该歌曲已被屏蔽或报错停抓";
+        lrcEl.innerHTML = '<div class="lrc-row">该歌曲已被屏蔽或报错停抓</div>';
+        toast("该歌曲已被屏蔽或报错停抓");
+        return;
       }
-      curLrcRaw = d.song.lyric_lrc || ""; curLrcSource = d.song.lyric_origin || d.song.lyric_source || "";
+      if (d.song.lyric_source === "reported_blocked") {
+        curLrcRaw = ""; curLrcSource = "reported_blocked";
+        if (isDebugActive()) dbgLogPlay("warn", "歌词", "所有词源均无其他版本，已暂停抓取", "");
+        lrcEl.innerHTML = '<div class="lrc-row">暂未找到其他可用版本歌词（已暂停抓取）</div>';
+        return;
+      }
+      curLrcRaw = d.song.lyric_lrc || "";
+      curLrcSource = d.song.lyric_origin || d.song.lyric_source || "";
+      if (isDebugActive()) dbgLogPlay(d.song.lyric_lrc ? "ok" : "warn", "歌词", d.song.lyric_lrc ? ("命中(" + (curLrcSource || "ok") + ")，已缓存至 D1 #" + (d.song.id || 0)) : "全网未匹配到歌词", "");
       parseLrc(d.song.lyric_lrc || "", d.song.lyric_trans || "");
     }
   }).catch(function(){});
@@ -1696,19 +1785,40 @@ function playQueueIdx(idx, fromAutoNext) {
 
 audio.addEventListener("error", function() {
   if (!audio.getAttribute("src")) return;
-  var seqAtErr = playSeq, badC = candidates[curCandIdx];
+  var seqAtErr = playSeq;
+  var badC = candidates[curCandIdx];
+  var errNames = { 1: "ABORTED(中断)", 2: "NETWORK(网络错误)", 3: "DECODE(解码失败)", 4: "SRC_NOT_SUPPORTED(格式/CORS/403)" };
+  var codeTxt = audio.error ? (errNames[audio.error.code] || ("ERR_" + audio.error.code)) : "UNKNOWN";
+  if (isDebugActive() && badC) dbgLogPlay("err", "Audio报错", badC.label + " 加载失败: " + codeTxt, badC.rawUrl || badC.url);
   if (badC && !badC.proxied) {
     var fallbackProxy = badC.proxyUrl || ("/api/stream?u=" + encodeURIComponent(badC.rawUrl || badC.url) + "&src=" + encodeURIComponent(badC.rawSrc || badC.label || "") + "&token=" + encodeURIComponent(TOKEN));
-    badC.proxied = true; badC.url = fallbackProxy;
-    if (badC.label.indexOf("[代理]") < 0) badC.label += "[代理]";
-    renderSrcBar(); autoWaitMeta = true; audio.src = fallbackProxy; return;
+    if (fallbackProxy) {
+      badC.proxied = true;
+      badC.url = fallbackProxy;
+      if (badC.label.indexOf("[代理]") < 0) badC.label += "[代理]";
+      renderSrcBar();
+      if (isDebugActive()) dbgLogPlay("warn", "自动代理重试", badC.label + " 直连失败，改走 /api/stream 代理", fallbackProxy);
+      autoWaitMeta = true;
+      audio.src = fallbackProxy;
+      return;
+    }
   }
-  if (curCandIdx >= 0 && curCandIdx + 1 < candidates.length) { pickCandidate(curCandIdx + 1, false); return; }
-  if (curSong && !cloudStarted && !cloudDone) { fetchCloudPlay(curSong, playSeq, true, "本地播放失败转云端", "intl"); return; }
+  if (curCandIdx >= 0 && curCandIdx + 1 < candidates.length) {
+    pickCandidate(curCandIdx + 1, false);
+    return;
+  }
+  if (curSong && !cloudStarted && !cloudDone) {
+    fetchCloudPlay(curSong, playSeq, true, "本地候选播放报错(" + codeTxt + ")");
+    return;
+  }
   if (cloudDone) {
     autoWaitMeta = false; setPlayIcon(false);
-    if (curSong) document.getElementById("dArtist").textContent = curSong.artist + " · 播放失败";
-    if (curIsAutoNext && playQueue.length > 1 && autoPlaySkipCount < 3) { autoPlaySkipCount++; setTimeout(function() { if (seqAtErr === playSeq) nextSong(true); }, 1000); }
+    if (curSong) document.getElementById("dArtist").textContent = curSong.artist + " · 播放失败（可打开调试或换源）";
+    if (curIsAutoNext && playQueue.length > 1 && autoPlaySkipCount < 3) {
+      autoPlaySkipCount++;
+      toast("该曲加载失败，自动切换下一首");
+      setTimeout(function() { if (seqAtErr === playSeq) nextSong(true); }, 1000);
+    }
   }
 });
 
