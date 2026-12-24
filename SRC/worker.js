@@ -360,6 +360,18 @@ function normalizeTitleForKey(s) {
 function splitFirstArtist(artist) { return String(artist || "").split(/[/,、]|\s+&\s+/)[0].trim(); }
 function makeNormKey(title, artist) { return `${normalizeTitleForKey(title)}|${normalizeName(splitFirstArtist(artist))}`; }
 
+function attachExt(s) {
+  if (!s) return s;
+  if (!s.ext_source && s.source_ids_json) {
+    try {
+      const ids = JSON.parse(s.source_ids_json);
+      if (ids.msr) return { ...s, ext_source: "msr", ext_id: String(ids.msr) };
+      if (ids.netease) return { ...s, ext_source: "netease", ext_id: String(ids.netease) };
+    } catch {}
+  }
+  return s;
+}
+
 function mapNeteaseSong(song) {
   if (!song || typeof song !== "object") return null;
   const title = String(song.name || song.title || "").trim(); if (!title) return null;
@@ -602,90 +614,55 @@ function recordGdCall() {
   while (gdReqWindow.length && now - gdReqWindow[0] > 300000) gdReqWindow.shift();
   gdReqWindow.push(now);
 }
-function isGdQuotaTight() {
-  const now = Date.now();
-  while (gdReqWindow.length && now - gdReqWindow[0] > 300000) gdReqWindow.shift();
-  const last10s = gdReqWindow.filter((t) => now - t < 10000).length;
-  return gdReqWindow.length >= 45 || last10s >= 6;
+const gdReqMap = new Map();
+function isGdQuotaTight(hostKey) {
+  const now = Date.now(), arr = (gdReqMap.get(hostKey) || []).filter((t) => now - t < 300000);
+  gdReqMap.set(hostKey, arr);
+  const last10s = arr.filter((t) => now - t < 10000).length;
+  return arr.length >= 48 || last10s >= 12;
 }
-
-async function getGdSiteMeta(host) {
-  const cached = gdMetaCache.get(host);
-  if (cached && Date.now() - cached.fetchedAt < 1800000) return cached;
-  let version = "2026.09.25", timeOffsetMs = 0;
-  const hdrs = { "User-Agent": UA, Referer: `https://${host}/` };
-  const [tRes, hRes] = await Promise.allSettled([
-    fetchTimeout(`https://${host}/time`, { headers: hdrs }, 2200),
-    fetchTimeout(`https://${host}/`, { headers: hdrs }, 2600),
-  ]);
-  if (tRes.status === "fulfilled" && tRes.value.ok) {
-    const srvSec = Number((await tRes.value.text()).trim());
-    if (Number.isFinite(srvSec) && srvSec > 1700000000) timeOffsetMs = srvSec * 1000 - Date.now();
-  }
-  if (hRes.status === "fulfilled" && hRes.value.ok) {
-    const htmlTxt = await hRes.value.text();
-    const vm = htmlTxt.match(/(?:version|VERSION)\s*[:=]\s*["'](202\d\.\d{1,2}\.\d{1,2})["']/) || htmlTxt.match(/\?v=(202\d\.\d{1,2}\.\d{1,2})/);
-    if (vm) version = vm[1];
-  }
-  const meta = { version, timeOffsetMs, fetchedAt: Date.now() };
-  gdMetaCache.set(host, meta);
-  return meta;
-}
-
-async function signGdSite(host, payload) {
-  const meta = await getGdSiteMeta(host);
-  const srvSec = Math.floor((Date.now() + meta.timeOffsetMs) / 1000);
-  const timePrefix = String(srvSec).slice(0, 9);
-  const verText = meta.version.split(".").map((p) => (p.length === 1 ? "0" + p : p)).join("");
-  const hex = await digestHex("MD5", `${timePrefix}|${host}|${verText}|${gdJsEncode(payload)}`);
-  return hex.slice(-8).toUpperCase();
+function recordGdCall(hostKey) {
+  const now = Date.now(), arr = (gdReqMap.get(hostKey) || []).filter((t) => now - t < 300000);
+  arr.push(now); gdReqMap.set(hostKey, arr);
 }
 
 async function gdCallJson(modeCfg, paramsObj, signPayload, timeoutMs = 4500, trace = null) {
-  const hostKey = modeCfg.host || "music-api.gdstudio.xyz";
+  const hostKey = modeCfg.tag || modeCfg.host || "gd";
   if (isGdCooling(hostKey)) { pushDebugTrace(trace, `${modeCfg.tag}:cooldown`); throw new Error("gd_cooldown"); }
-  if (isGdQuotaTight()) { pushDebugTrace(trace, `${modeCfg.tag}:local_throttle`); throw new Error("gd_quota_guard"); }
-  recordGdCall();
+  if (isGdQuotaTight(hostKey)) { pushDebugTrace(trace, `${modeCfg.tag}:local_throttle`); throw new Error("gd_quota_guard"); }
+  recordGdCall(hostKey);
 
-  let reqUrl = "", hdrs = { "User-Agent": UA, Accept: "application/json" };
-  if (modeCfg.kind === "site") {
-    const s = await signGdSite(modeCfg.host, signPayload);
-    const qs = new URLSearchParams({ ...paramsObj, s }).toString();
-    reqUrl = `https://${modeCfg.host}/api.php?${qs}`;
-    hdrs = { ...hdrs, Referer: `https://${modeCfg.host}/`, Origin: `https://${modeCfg.host}`, "X-Requested-With": "XMLHttpRequest" };
-  } else {
-    const sep = modeCfg.base.includes("?") ? "&" : "?";
-    const qs = new URLSearchParams(paramsObj).toString();
-    reqUrl = `${modeCfg.base}${sep}${qs}`;
-    hdrs = { ...hdrs, Referer: "https://music.gdstudio.xyz/", Origin: "https://music.gdstudio.xyz" };
+  const sep = modeCfg.base.includes("?") ? "&" : "?";
+  const reqUrl = `${modeCfg.base}${sep}${new URLSearchParams(paramsObj).toString()}`;
+  pushDebugTrace(trace, `${modeCfg.tag}:route=${reqUrl}`);
+  const r = await fetchTimeout(reqUrl, {
+    headers: { "User-Agent": UA, Accept: "application/json", Referer: "https://music.gdstudio.xyz/", Origin: "https://music.gdstudio.xyz" },
+  }, timeoutMs);
+  if (r.status === 429 || r.status === 503 || r.status === 403) {
+    markGdRateLimited(hostKey, r.status === 429 ? 25 : 15);
+    throw new Error(`http_${r.status}`);
   }
-  pushDebugTrace(trace, `${modeCfg.tag}:route=${reqUrl.split("&s=")[0]}`);
-  const r = await fetchTimeout(reqUrl, { headers: hdrs }, timeoutMs);
-  if (r.status === 429 || r.status === 503) { markGdRateLimited(hostKey, r.status === 429 ? 25 : 12); throw new Error(`http_${r.status}`); }
   if (!r.ok) throw new Error(`http_${r.status}`);
   const ct = (r.headers.get("content-type") || "").toLowerCase();
   if (ct && !ct.includes("json")) throw new Error("non_json");
   return r.json();
 }
 
+// 云端 Worker 统一走不被 403 封锁的 GD API 通道（国内优先无 bridge -> 1.5s 后海外满血 xbridge3）
 function resolveGdEndpoints(cfg) {
   const srcMap = new Map((cfg?.sources || []).map((s) => [s.id, s]));
-  const parseEp = (id, defUrl, defKind, defHost) => {
+  const customOrFallback = (id, defUrl) => {
     const row = srcMap.get(id);
     if (row && Number(row.enabled) === 0) return null;
-    const raw = String(row?.endpoint || defUrl).trim();
-    try {
-      const u = new URL(raw);
-      const isMainSite = u.hostname === "music.gdstudio.org" || u.hostname === "music.gdstudio.xyz";
-      return { kind: isMainSite ? "site" : "dev", host: u.hostname, base: raw.includes("use_xbridge3") || isMainSite ? raw : `${raw}${raw.includes("?") ? "&" : "?"}use_xbridge3=true`, tag: id };
-    } catch {
-      return { kind: defKind, host: defHost, base: defUrl, tag: id };
-    }
+    let raw = String(row?.endpoint || defUrl).trim();
+    // 主站 .org/.xyz HTML 域名会对 Worker 机房返 403，自动映射为对应的 API 接口
+    if (/^https?:\/\/music\.gdstudio\.(org|xyz)/i.test(raw)) raw = defUrl;
+    return { host: new URL(raw).hostname, base: raw, tag: id };
   };
   return {
-    cn: parseEp("gd_cn", "https://music.gdstudio.org/api.php", "site", "music.gdstudio.org"),
-    intl: parseEp("gd_intl", "https://music.gdstudio.xyz/api.php", "site", "music.gdstudio.xyz"),
-    dev: parseEp("gdstudio", "https://music-api.gdstudio.xyz/api.php?use_xbridge3=true", "dev", "music-api.gdstudio.xyz"),
+    cn: customOrFallback("gd_cn", "https://music-api.gdstudio.xyz/api.php"),
+    intl: customOrFallback("gd_intl", "https://music-api.gdstudio.xyz/api.php?use_xbridge3=true"),
+    dev: customOrFallback("gdstudio", "https://music-api.gdstudio.xyz/api.php?use_xbridge3=true"),
   };
 }
 
@@ -696,13 +673,11 @@ async function liveSearchGdSongsWithMeta(query, limit = 25, page = 1, junkList =
 
   const providers = useIntl ? ["joox", "netease"] : ["netease"];
   const out = [], seen = new Set(); let rawCount = 0;
-
   for (const source of providers) {
     try {
       const data = await gdCallJson(modeCfg, { types: "search", source, name: query, count: String(Math.min(25, limit)), pages: String(Math.max(1, page)) }, query, 3800, debugLog);
       if (!Array.isArray(data)) continue;
       rawCount += data.length;
-      if (debugLog) debugLog.push(`${modeCfg.tag}_${source}:ok(${data.length})`);
       for (const item of data) {
         const title = String(item?.name || "").trim(), artist = Array.isArray(item?.artist) ? item.artist.join(" / ") : String(item?.artist || ""), album = String(item?.album || "");
         if (!title || hasBadVariantMeta(title, artist, album, query) || isJunkTitle(title, query, junkList, artist, album)) continue;
@@ -710,7 +685,7 @@ async function liveSearchGdSongsWithMeta(query, limit = 25, page = 1, junkList =
         const src = String(item.source || source), id = String(item.url_id || item.id || "");
         if (!id) continue;
         const norm_key = makeNormKey(title, artist); if (seen.has(norm_key)) continue; seen.add(norm_key);
-        out.push({ id: 0, norm_key, title, artist: artist || "未知歌手", album, cover: "", duration: Number(item.duration || item.extra_data?.duration || 0), category: "全网搜索", source_ids_json: src === "netease" && /^\d+$/.test(id) ? JSON.stringify({ netease: id }) : JSON.stringify({ gd_src: src, gd_id: id }), ext_source: src, ext_id: id });
+        out.push({ id: 0, norm_key, title, artist: artist || "未知歌手", album, cover: "", duration: Number(item.duration || 0), category: "全网搜索", source_ids_json: src === "netease" && /^\d+$/.test(id) ? JSON.stringify({ netease: id }) : JSON.stringify({ gd_src: src, gd_id: id }), ext_source: src, ext_id: id });
       }
       if (out.length >= 10) break;
     } catch (e) { if (debugLog) debugLog.push(`${modeCfg.tag}_${source}:err(${e?.message})`); }
@@ -725,7 +700,11 @@ async function liveSearchGdSongs(query, limit = 25, page = 1, junkList = DEFAULT
 async function gdFetchUrlById(modeCfg, source, trackId, song, br = "320", trace = null) {
   const d = await gdCallJson(modeCfg, { types: "url", source, id: String(trackId), br: String(br) }, String(trackId), 4200, trace);
   if (!isBasicAudioUrl(d?.url)) throw new Error("empty_url");
-  if (d?.size && song.duration >= 90 && Number(d.size) < Math.max(1050, song.duration * 6)) throw new Error(`small_30s(${d.size}KB)`);
+  if (d?.size) {
+    const sz = Number(d.size);
+    if ((song.duration >= 90 && sz < Math.max(1050, song.duration * 6)) || (!song.duration && sz < 900)) throw new Error(`small_30s(${sz}KB)`);
+    return { url: d.url, source: `${modeCfg.tag}:${source}`, needProxy: source === "bilibili" || d.url.startsWith("http://"), gdSrc: source, gdId: String(trackId) };
+  }
   const real = await verifyNot30sTrial(d.url, song.duration, source === "bilibili" ? { Referer: "https://www.bilibili.com/" } : {}, 44, source === "netease", trace);
   if (!real) throw new Error("probe_30s_rejected");
   return { url: real, source: `${modeCfg.tag}:${source}`, needProxy: source === "bilibili" || real.startsWith("http://"), gdSrc: source, gdId: String(trackId) };
@@ -734,8 +713,7 @@ async function gdFetchUrlById(modeCfg, source, trackId, song, br = "320", trace 
 async function gdSearchAndResolve(modeCfg, platforms, song, br = "320", junkWords = DEFAULT_JUNK_WORDS, trace = null, reqMs = 4500) {
   const cleanArtist = splitFirstArtist(song.artist || "");
   const kw = `${normalizeName(song.title)} ${cleanArtist}`.trim();
-  const strict = isStrictSong(song);
-  const minScore = strict ? 65 : 20;
+  const strict = isStrictSong(song), minScore = strict ? 65 : 20;
 
   for (const plat of platforms) {
     try {
@@ -743,8 +721,7 @@ async function gdSearchAndResolve(modeCfg, platforms, song, br = "320", junkWord
       if (!Array.isArray(arr) || !arr.length) { pushDebugTrace(trace, `${modeCfg.tag}:${plat}:empty`); continue; }
       let best = null, bsc = -100;
       for (const item of arr) {
-        const rawDur = Number(item.duration || item.extra_data?.duration || 0);
-        const dur = rawDur > 10000 ? Math.round(rawDur / 1000) : rawDur;
+        const rawDur = Number(item.duration || 0), dur = rawDur > 10000 ? Math.round(rawDur / 1000) : rawDur;
         const sc = scoreCandidate(item.name, item.artist, song.title, song.artist, dur, song.duration, junkWords, strict, item.album || "");
         if (sc > bsc) { bsc = sc; best = item; }
       }
@@ -761,7 +738,6 @@ async function gdSearchAndResolve(modeCfg, platforms, song, br = "320", junkWord
   throw new Error(`${modeCfg.tag}_miss`);
 }
 
-// -------- 主解析引擎：塞壬/R2 -> Vercel网易云免费直连 -> GD国内(0~1.5s) -> GD国际满血(1.5s接力) --------
 async function resolvePlayUrl(song, quality, env, prefer = "", skip = "", forceTier = 0, debugMode = false) {
   const ids = JSON.parse(song.source_ids_json || "{}");
   if (!ids.netease && String(song.ext_source || "").toLowerCase() === "netease" && /^\d+$/.test(String(song.ext_id || ""))) ids.netease = String(song.ext_id);
@@ -771,44 +747,36 @@ async function resolvePlayUrl(song, quality, env, prefer = "", skip = "", forceT
   const strictIdentity = isStrictSong(song);
   const br = quality === "super" ? "999" : (quality === "low" ? "128" : (quality === "standard" ? "192" : "320"));
 
-  // 0. 站内 R2 与 塞壬唱片官方直连（0 GD 配额消耗）
-  if (ids.r2 && env.R2 && env.R2_PUBLIC_URL) {
-    const r2Url = `${env.R2_PUBLIC_URL.replace(/\/$/, "")}/${ids.r2}`;
-    return { url: r2Url, source: "r2", tier: 1, trace, outcomes, ...(debugMode ? { debugSources: [{ source: "r2", status: "hit", ms: 0 }] } : {}) };
-  }
+  if (ids.r2 && env.R2 && env.R2_PUBLIC_URL) return { url: `${env.R2_PUBLIC_URL.replace(/\/$/, "")}/${ids.r2}`, source: "r2", tier: 1, trace, outcomes };
   if (ids.msr && isEnabled("msr")) {
     const msrBase = (srcMap.get("msr")?.endpoint || "https://monster-siren.hypergryph.com/api").replace(/\/$/, "");
     const t0 = Date.now();
     try {
       const u = (await (await fetchTimeout(`${msrBase}/song/${ids.msr}`, {}, 4000)).json())?.data?.sourceUrl;
-      if (u) {
-        outcomes.push({ source: "msr", status: "hit", ms: Date.now() - t0 });
-        return { url: u, source: "msr", tier: 1, trace, outcomes, ...(debugMode ? { debugSources: [{ source: "msr", status: "hit", ms: Date.now() - t0 }] } : {}) };
-      }
-    } catch (e) { trace.push("msr:err"); outcomes.push({ source: "msr", status: "failed", ms: Date.now() - t0 }); }
+      if (u) { outcomes.push({ source: "msr", status: "hit", ms: Date.now() - t0 }); return { url: u, source: "msr", tier: 1, trace, outcomes }; }
+    } catch { trace.push("msr:err"); outcomes.push({ source: "msr", status: "failed", ms: Date.now() - t0 }); }
   }
 
   const tier = getSongDifficulty(song, ids, forceTier), tCfg = TIER_CFG[tier] || TIER_CFG[3];
   const eps = resolveGdEndpoints(cfg), skipSet = new Set(String(skip || "").split(",").map((x) => x.trim()).filter(Boolean));
   trace.push(`T${tier}`);
 
-  // 0.5 若已记住有效 GD 海外/直通 trackId，直接 1 次 types=url 请求直出（省去 search 请求！）
   if (ids.gd_src && ids.gd_id && !skipSet.has(ids.gd_src)) {
-    const ep = ids.gd_src === "netease" ? (eps.cn || eps.dev) : (eps.intl || eps.dev);
+    const ep = ids.gd_src === "netease" ? eps.cn : eps.intl;
     if (ep) {
       const t0 = Date.now();
       try {
         const hit = await gdFetchUrlById(ep, ids.gd_src, ids.gd_id, song, br, trace);
         outcomes.push({ source: ep.tag, status: "hit", ms: Date.now() - t0 });
-        return { ...hit, tier: 1, trace, outcomes, ...(debugMode ? { debugSources } : {}) };
+        return { ...hit, tier: 1, trace, outcomes };
       } catch (e) { trace.push(`cached_gd_err:${e.message}`); }
     }
   }
 
-  // 1. 第 1 阶段（0 ~ 1.5s · 国内版优先）：Vercel Netease + GD 国内版 (music.gdstudio.org)
+  // 第 1 阶段 (0 ~ 1.5s)：国内优先（Vercel Netease + GD 国内开发者直取 netease ID）
   if (prefer !== "intl" && !skipSet.has("gd_cn")) {
     const cnTasks = [];
-    if (cfg.neApiUrl && ids.netease && !strictIdentity) {
+    if (cfg.neApiUrl && ids.netease) {
       cnTasks.push((async () => {
         const r = await fetchTimeout(`${cfg.neApiUrl}/song/url/v1?id=${ids.netease}&level=${quality === "super" ? "lossless" : "exhigh"}`, {}, 1400);
         const d = (await r.json())?.data?.[0];
@@ -820,13 +788,11 @@ async function resolvePlayUrl(song, quality, env, prefer = "", skip = "", forceT
     }
     if (eps.cn) {
       cnTasks.push((async () => {
-        if (ids.netease && !strictIdentity) {
-          const valid = await validateNeteaseSongId(song, ids.netease, cfg.neApiUrl);
-          if (valid) {
-            try { return await gdFetchUrlById(eps.cn, "netease", ids.netease, song, br, trace); } catch {}
-          }
+        if (ids.netease) {
+          const valid = !strictIdentity || (await validateNeteaseSongId(song, ids.netease, cfg.neApiUrl));
+          if (valid) return await gdFetchUrlById(eps.cn, "netease", ids.netease, song, br, trace);
         }
-        return await gdSearchAndResolve(eps.cn, ["netease", "kuwo"], song, br, cfg.junkWords, trace, 1450);
+        return await gdSearchAndResolve(eps.cn, ["netease"], song, br, cfg.junkWords, trace, 1450);
       })());
     }
     if (cnTasks.length) {
@@ -834,54 +800,32 @@ async function resolvePlayUrl(song, quality, env, prefer = "", skip = "", forceT
       try {
         const cnHit = await raceWithDeadline(Promise.any(cnTasks), 1500);
         outcomes.push({ source: "gd_cn", status: "hit", ms: Date.now() - t0 });
-        if (debugMode) debugSources.push({ source: "gd_cn", status: "hit", ms: Date.now() - t0, detail: cnHit.source, trace: [...trace] });
-        return { ...cnHit, tier, trace, outcomes, ...(debugMode ? { debugSources } : {}) };
+        return { ...cnHit, tier, trace, outcomes };
       } catch (e) {
-        trace.push(e?.message === "deadline" ? "cn:1500ms_timeout->intl" : "cn:miss->intl");
+        trace.push(e?.message === "deadline" ? "cn:1500ms->intl" : "cn:miss->intl");
         outcomes.push({ source: "gd_cn", status: "failed", ms: Date.now() - t0 });
-        if (debugMode) debugSources.push({ source: "gd_cn", status: "failed", ms: Date.now() - t0, error: e?.message || "cn_miss" });
       }
     }
   }
 
-  // 2. 第 2 阶段（1.5s 未返回 -> GD 国际满血版 music.gdstudio.xyz + 开发者 API 接力）
+  // 第 2 阶段 (1.5s 后)：GD 国际满血桥接（joox -> bilibili -> kuwo -> netease）
   const intlEp = eps.intl || eps.dev;
   if (intlEp && !skipSet.has("gd_intl")) {
     const t0 = Date.now();
-    const intlPlatforms = strictIdentity ? ["joox", "kuwo", "embeat", "tidal", "qobuz", "bilibili"] : ["joox", "kuwo", "netease", "bilibili", "embeat"];
     try {
       const intlHit = await raceWithDeadline(
-        gdSearchAndResolve(intlEp, intlPlatforms, song, br, cfg.junkWords, trace, tCfg.reqMs),
+        gdSearchAndResolve(intlEp, ["joox", "bilibili", "kuwo", "netease"], song, br, cfg.junkWords, trace, tCfg.reqMs),
         tCfg.intlBudgetMs
       );
       outcomes.push({ source: intlEp.tag, status: "hit", ms: Date.now() - t0 });
-      if (debugMode) debugSources.push({ source: intlEp.tag, status: "hit", ms: Date.now() - t0, detail: intlHit.source, trace: [...trace] });
-      return { ...intlHit, tier, trace, outcomes, ...(debugMode ? { debugSources } : {}) };
+      return { ...intlHit, tier, trace, outcomes };
     } catch (e) {
       trace.push(`${intlEp.tag}:${e?.message || "fail"}`);
       outcomes.push({ source: intlEp.tag, status: "failed", ms: Date.now() - t0 });
-      if (debugMode) debugSources.push({ source: intlEp.tag, status: "failed", ms: Date.now() - t0, error: e?.message });
     }
   }
 
-  // 3. 若主站签名版失败且开发者 API 可用，再由开发者 API 兜底一次 (joox / bilibili / netease)
-  if (eps.dev && eps.dev !== intlEp && !skipSet.has("gdstudio")) {
-    const t0 = Date.now();
-    try {
-      const devHit = await raceWithDeadline(
-        gdSearchAndResolve(eps.dev, ["joox", "bilibili", "netease"], song, br, cfg.junkWords, trace, tCfg.reqMs),
-        Math.min(5000, tCfg.intlBudgetMs)
-      );
-      outcomes.push({ source: "gdstudio", status: "hit", ms: Date.now() - t0 });
-      if (debugMode) debugSources.push({ source: "gdstudio", status: "hit", ms: Date.now() - t0, detail: devHit.source });
-      return { ...devHit, tier, trace, outcomes, ...(debugMode ? { debugSources } : {}) };
-    } catch (e) {
-      trace.push(`gd_dev:${e?.message || "fail"}`);
-      outcomes.push({ source: "gdstudio", status: "failed", ms: Date.now() - t0 });
-    }
-  }
-
-  return { error: "GD 国内/国际版及塞壬均未命中完整源", tier, trace, outcomes, ...(debugMode ? { debugSources } : {}) };
+  return { error: "GD 国内/国际版及塞壬均未命中完整源", tier, trace, outcomes };
 }
 
 async function resolveAllPlayUrls(song, quality, env, debugMode = false, skip = "") {
@@ -1498,7 +1442,9 @@ export default {
           const map = new Map();
           for (let i = 0; i < ids.length; i += 80) {
             const chunk = ids.slice(i, i + 80), ph = chunk.map(() => "?").join(",");
-            for (const s of (await env.DB.prepare(`SELECT id,norm_key,title,artist,album,cover,duration,category,source_ids_json FROM songs WHERE is_blocked=0 AND id IN (${ph})`).bind(...chunk).all()).results || []) map.set(s.id, { ...s, cover: httpsCover(s.cover) });
+            for (const s of (await env.DB.prepare(`SELECT id,norm_key,title,artist,album,cover,duration,category,source_ids_json FROM songs WHERE is_blocked=0 AND id IN (${ph})`).bind(...chunk).all()).results || []) {
+              map.set(s.id, attachExt({ ...s, cover: httpsCover(s.cover) }));
+            }
           }
           return json({ chart: { id: chart.id, title: chart.title, cover: httpsCover(chart.cover), description: chart.description }, songs: ids.map((sid) => map.get(sid)).filter(Boolean) }, 200, { "Cache-Control": `public, max-age=${ttl}` });
         });
@@ -1524,7 +1470,7 @@ export default {
         const computeArtist = async (ttl) => {
           const debugLog = debugAllowed ? [] : null;
           if (page === 1) {
-            let localRows = name ? ((await env.DB.prepare("SELECT id,norm_key,title,artist,album,cover,duration,category,source_ids_json FROM songs WHERE is_blocked = 0 AND artist LIKE ? ORDER BY score DESC LIMIT 50").bind(`%${name}%`).all()).results || []).map((r) => ({ ...r, cover: httpsCover(r.cover) })) : [];
+            let localRows = name ? ((await env.DB.prepare("SELECT id,norm_key,title,artist,album,cover,duration,category,source_ids_json FROM songs WHERE is_blocked = 0 AND artist LIKE ? ORDER BY score DESC LIMIT 50").bind(`%${name}%`).all()).results || []).map((r) => attachExt({ ...r, cover: httpsCover(r.cover) })) : [];
             const seen = new Set(localRows.map((r) => r.norm_key));
             const official = await fetchOfficialArtistData(name, /^\d+$/.test(requestedId) ? requestedId : "", cfg.junkWords, debugLog, cfg.neApiUrl);
             const mergedSongs = [...localRows];
@@ -1628,20 +1574,18 @@ export default {
           let localRows = [];
           if (page === 1) {
             const tokens = q.split(/\s+/).map((t) => t.replace(/"/g, "").trim()).filter(Boolean);
-            if (tokens.length && tokens.every((t) => t.length >= 3)) localRows = ((await env.DB.prepare(`SELECT s.id,s.norm_key,s.title,s.artist,s.album,s.cover,s.duration,s.category,s.source_ids_json FROM songs_fts f JOIN songs s ON s.id = f.rowid WHERE songs_fts MATCH ? AND s.is_blocked = 0 ORDER BY s.score DESC LIMIT 30`).bind(tokens.map((t) => `"${t}"`).join(" ")).all()).results || []).map((r) => ({ ...r, cover: httpsCover(r.cover) }));
+            if (tokens.length && tokens.every((t) => t.length >= 3)) localRows = ((await env.DB.prepare(`SELECT s.id,s.norm_key,s.title,s.artist,s.album,s.cover,s.duration,s.category,s.source_ids_json FROM songs_fts f JOIN songs s ON s.id = f.rowid WHERE songs_fts MATCH ? AND s.is_blocked = 0 ORDER BY s.score DESC LIMIT 30`).bind(tokens.map((t) => `"${t}"`).join(" ")).all()).results || []).map((r) => attachExt({ ...r, cover: httpsCover(r.cover) }));
             if (!localRows.length && tokens.length) {
               const likeConds = tokens.map(() => "(title LIKE ? OR artist LIKE ? OR album LIKE ?)").join(" AND ");
-              localRows = ((await env.DB.prepare(`SELECT id,norm_key,title,artist,album,cover,duration,category,source_ids_json FROM songs WHERE is_blocked = 0 AND ${likeConds} ORDER BY score DESC LIMIT 25`).bind(...tokens.flatMap((t) => [`%${t}%`, `%${t}%`, `%${t}%`])).all()).results || []).map((r) => ({ ...r, cover: httpsCover(r.cover) }));
+              localRows = ((await env.DB.prepare(`SELECT id,norm_key,title,artist,album,cover,duration,category,source_ids_json FROM songs WHERE is_blocked = 0 AND ${likeConds} ORDER BY score DESC LIMIT 25`).bind(...tokens.flatMap((t) => [`%${t}%`, `%${t}%`, `%${t}%`])).all()).results || []).map((r) => attachExt({ ...r, cover: httpsCover(r.cover) }));
             }
           }
           const merged = localRows.filter((r) => !hasBadVariantMeta(r.title, r.artist, r.album, q) && !isJunkTitle(r.title, q, cfg.junkWords, r.artist, r.album));
           const seen = new Set(merged.map((r) => r.norm_key));
 
-          // Phase 1 (0 ~ 1.5s): 优先走国内网易云 / Vercel 网易云（0 GD额度消耗）
           const neSongs = await raceWithDeadline(liveSearchSongs(q, 35, page, cfg.junkWords, null, debugLog, cfg.neApiUrl), 1500).catch(() => []);
           for (const item of neSongs) if (!seen.has(item.norm_key)) { seen.add(item.norm_key); merged.push(item); }
 
-          // 若 1.5s 内国内搜出不足 5 首，才开启 GD 海外国际版补全（严格省配额）
           let gdRaw = 0;
           if (merged.length < 5) {
             if (debugLog) debugLog.push("search:cn<5->gd_intl");
@@ -1655,7 +1599,6 @@ export default {
         };
         return debugAllowed ? runSearch(0) : withEdgeCache(ctx, `/search/${encodeURIComponent(q)}/${page}`, 300, runSearch);
       }
-
       if (path === "/api/lyrics/search") {
         const q = (url.searchParams.get("q") || "").trim(), page = Math.max(1, Number(url.searchParams.get("page") || 1)), src = (url.searchParams.get("source") || "all").trim().toLowerCase(), neApi = (await getRuntimeCfg(env)).neApiUrl;
         if (!q) return json({ items: [], hasMore: false });
