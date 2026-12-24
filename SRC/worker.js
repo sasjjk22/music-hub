@@ -609,11 +609,7 @@ function gdJsEncode(val) {
 }
 function isGdCooling(host) { return (gdCooldownMap.get(host) || 0) > Date.now(); }
 function markGdRateLimited(host, sec = 18) { gdCooldownMap.set(host, Date.now() + sec * 1000); }
-function recordGdCall() {
-  const now = Date.now();
-  while (gdReqWindow.length && now - gdReqWindow[0] > 300000) gdReqWindow.shift();
-  gdReqWindow.push(now);
-}
+
 const gdReqMap = new Map();
 function isGdQuotaTight(hostKey) {
   const now = Date.now(), arr = (gdReqMap.get(hostKey) || []).filter((t) => now - t < 300000);
