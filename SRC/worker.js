@@ -1228,7 +1228,7 @@ export default {
       if (request.method === "OPTIONS") return json({ ok: true });
       const url = new URL(request.url);
       let path = url.pathname, pathToken = "";
-      const shareRoute = path.match(/^\/s\/([^/]+)\/(musicfree\.json|music-hub\.js|lx-source\.js|msr\.js)$/);
+      const shareRoute = path.match(/^\/s\/([^/]+)\/(musicfree\.json|music-hub\.js|netease\.js|qq\.js|migu\.js|bili\.js|kuwo\.js|lx-source\.js|msr\.js)$/);
       if (shareRoute) { pathToken = decodeURIComponent(shareRoute[1]); path = "/" + shareRoute[2]; }
 
       if (path === "/" || path === "/player") return html(PLAYER_HTML, 200, { "Cache-Control": "public, max-age=0, must-revalidate" });
@@ -1818,9 +1818,9 @@ function mapSong(s) {
 function mapSheet(p) { return { id: String(p.id), title: p.title, artist: p.artist || "MusicHub", artwork: p.cover, playCount: p.playCount || 0, worksNum: p.worksNum || 0, description: p.description || "" }; }
 
 module.exports = {
-  platform: "MusicHub·GD纯净版",
+  platform: "MusicHub·自建云端",
   author: "MusicHub",
-  version: "4.0.0",
+  version: "4.0.1",
   srcUrl: SRC_URL,
   cacheControl: "no-cache",
   supportedSearchType: ["music", "album", "artist", "sheet", "lyric"],
@@ -1892,6 +1892,45 @@ module.exports = {
         return new Response(pluginCode, { headers: { "Content-Type": "application/javascript; charset=utf-8" } });
       }
 
+const legacyCompatMap = {
+        "/netease.js": "MusicHub·网易聚合",
+        "/qq.js": "MusicHub·QQ解析",
+        "/kuwo.js": "MusicHub·酷我直连",
+        "/bili.js": "MusicHub·B站直连",
+        "/migu.js": "MusicHub·咪咕直连",
+      };
+      if (legacyCompatMap[path]) {
+        const compatCode = `"use strict";
+const axios = require("axios");
+const BASE = ${JSON.stringify(origin)};
+const TOKEN = ${JSON.stringify(cleanAccessToken)};
+const SRC_URL = ${JSON.stringify(origin + "/s/" + tkSeg + path)};
+const H = TOKEN ? { "X-Access-Token": TOKEN } : {};
+module.exports = {
+  platform: ${JSON.stringify(legacyCompatMap[path])},
+  author: "MusicHub",
+  version: "2.0.0",
+  srcUrl: SRC_URL,
+  cacheControl: "no-cache",
+  supportedSearchType: ["music"],
+  async search(q, p, t) {
+    if (t !== "music") return { isEnd: true, data: [] };
+    const { data } = await axios.get(BASE + "/api/search", { params: { q: q, page: p }, headers: H, timeout: 10000 });
+    return { isEnd: !data.hasMore, data: (data.songs || []).map(function(s) { return { id: String(s.id || 0), title: s.title, artist: s.artist, album: s.album, artwork: s.cover, duration: s.duration, ext_source: s.ext_source || "", ext_id: s.ext_id || "" }; }) };
+  },
+  async getMediaSource(item, q) {
+    const { data } = await axios.get(BASE + "/api/play", { params: { id: item.id || 0, q: q || "high", ext_source: item.ext_source, ext_id: item.ext_id, title: item.title, artist: item.artist, album: item.album, cover: item.artwork, duration: item.duration || 0 }, headers: H, timeout: 15000 });
+    if (!data || data.error || !data.url) throw new Error((data && data.error) || "解析失败");
+    return data.needProxy && data.proxyUrl ? { url: data.proxyUrl } : { url: data.url };
+  },
+  async getLyric(item) {
+    const { data } = await axios.get(BASE + "/api/song", { params: { id: item.id || 0, ext_source: item.ext_source, ext_id: item.ext_id, title: item.title, artist: item.artist, duration: item.duration || 0 }, headers: H, timeout: 8000 });
+    return { rawLrc: (data.song && data.song.lyric_lrc) || "", translation: (data.song && data.song.lyric_trans) || undefined };
+  }
+};`;
+        return new Response(compatCode, { headers: { "Content-Type": "application/javascript; charset=utf-8" } });
+      }
+      
       if (path === "/msr.js") {
         const msrCode = `"use strict";const axios=require("axios");const SRC_URL=${JSON.stringify(origin+"/s/"+tkSeg+"/msr.js")};const API="https://monster-siren.hypergryph.com/api";let cache=null,cacheTs=0;async function getAll(){if(cache&&cache.length&&Date.now()-cacheTs<1800000)return cache;const{data}=await axios.get(API+"/songs",{timeout:8000});if(data?.data?.list?.length){cache=data.data.list;cacheTs=Date.now();}return cache||[];}module.exports={platform:"MusicHub·塞壬直连",author:"MusicHub",version:"1.1.0",srcUrl:SRC_URL,cacheControl:"no-cache",supportedSearchType:["music","album"],async search(q,p,t){var ql=String(q||"").toLowerCase();if(t==="album"){const{data}=await axios.get(API+"/albums",{timeout:8000});var albs=(data?.data||[]).filter(a=>!ql||a.name.toLowerCase().includes(ql)).slice((p-1)*20,p*20);return{isEnd:albs.length<20,data:albs.map(a=>({id:a.cid,title:a.name,artist:(a.artistes||[]).join(" / ")||"塞壬唱片-MSR",artwork:a.coverUrl}))};}var all=await getAll(),m=all.filter(s=>!ql||s.name.toLowerCase().includes(ql)||(s.artists||[]).join(",").toLowerCase().includes(ql));return{isEnd:p*20>=m.length,data:m.slice((p-1)*20,p*20).map(s=>({id:s.cid,title:s.name,artist:(s.artists||[]).join(" / ")||"塞壬唱片-MSR"}))};},async getAlbumInfo(alb){const{data}=await axios.get(API+"/album/"+alb.id+"/detail",{timeout:8000});var d=data?.data||{},fb=(d.artistes||[]).join(" / ")||"塞壬唱片-MSR";return{isEnd:true,albumItem:Object.assign({},alb,{artwork:d.coverUrl}),musicList:(d.songs||[]).map(s=>({id:s.cid,title:s.name,artist:(s.artistes&&s.artistes.length)?s.artistes.join(" / "):fb,album:d.name,artwork:d.coverUrl}))};},async getMediaSource(item){const{data}=await axios.get(API+"/song/"+item.id,{timeout:8000});if(!data?.data?.sourceUrl)throw new Error("无官方直链");return{url:data.data.sourceUrl};},async getLyric(item){try{const{data}=await axios.get(API+"/song/"+item.id,{timeout:6000});if(data?.data?.lyricUrl)return{rawLrc:String((await axios.get(data.data.lyricUrl,{timeout:6000})).data||"")};}catch(_){}return{rawLrc:""};},async getTopLists(){const{data}=await axios.get(API+"/albums",{timeout:8000});return[{title:"塞壬唱片官方专辑库",data:(data?.data||[]).slice(0,30).map(a=>({id:a.cid,title:a.name,coverImg:a.coverUrl,description:(a.artistes||[]).join(" / ")}))}];},async getTopListDetail(tl){const r=await this.getAlbumInfo(tl);return{isEnd:true,topListItem:Object.assign({},tl,{coverImg:r.albumItem.artwork}),musicList:r.musicList};}};`;
         return new Response(msrCode, { headers: { "Content-Type": "application/javascript; charset=utf-8" } });
@@ -1905,7 +1944,7 @@ module.exports = {
       if (path === "/musicfree.json") {
         return json({
           plugins: [
-            { name: "MusicHub·GD纯净版", url: `${origin}/s/${tkSeg}/music-hub.js`, version: "4.0.0" },
+            { name: "MusicHub·自建云端", url: `${origin}/s/${tkSeg}/music-hub.js`, version: "4.0.1" },
             { name: "MusicHub·塞壬直连", url: `${origin}/s/${tkSeg}/msr.js`, version: "1.1.0" },
           ],
         });
